@@ -105,7 +105,7 @@ jobs:
           sudo touch /etc/dovecot/local.conf
           sudo chmod 777 /etc/dovecot/local.conf
           sudo sh -c "printf '%s\n' 'listen = *, ::' >> /etc/dovecot/local.conf"
-          sudo sh -c "printf '%s\n' 'mail_driver = maildir' 'mail_path = ~/Maildir' 'mail_inbox_path =' >> /etc/dovecot/local.conf"
+          sudo sh -c "printf '%s\n' 'mail_driver = maildir' 'mail_path = ~/Maildir' 'mail_inbox_path = ~/Maildir' >> /etc/dovecot/local.conf"
           sudo sh -c "printf '%s\n' 'auth_allow_cleartext = yes' >> /etc/dovecot/local.conf"
           sudo sh -c "printf '%s\n' 'mail_max_userip_connections = 10000' >> /etc/dovecot/local.conf"
           sudo service dovecot restart
