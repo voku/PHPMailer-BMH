@@ -27,7 +27,7 @@
 '---------------------------------------------------------------------------'
 
 /**
- * next rule number (BODY): 0262 <br />
+ * next rule number (BODY): 0263 <br />
  * default category:        unrecognized: <br />
  * default rule no.:        0000 <br />
  */
@@ -650,6 +650,45 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          */
         switch ($action) {
             case 'failed':
+                // Known texts about the sender (rule 0262) that a broad rule below takes for a dead recipient.
+                // They only count in the Diagnostic-Code of the returned recipient and if nothing else in it says that the recipient is dead.
+                $sender_rejected = false;
+
+                if (
+                    $diag_code !== $dsn_msg
+                    &&
+                    // only a quick check, most reports have none of these words
+                    \preg_match('/blocked|spamhaus|policy|policies|rcpthosts|verify/i', $diag_code)
+                ) {
+                    // the text can be wrapped and the code can be repeated in each line
+                    $text = (string) \preg_replace('/\s+(?:[45]\d\d[ -](?:[45]\.\d+\.\d+\s+)?)?/', ' ', $diag_code);
+                    // Exim: these words are about the sender
+                    $text = (string) \preg_replace('/(verification failed for .{0,600}?)(?:no such user here|unrouteable address|the account or domain may not exist)(.{0,600}?sender verify failed)/i', '$1$2', $text, 1, $exim);
+
+                    $sender_rejected = (
+                        $exim
+                        ||
+                        \preg_match('/unusual rate of unsolicited mail originating from your (?:ip address|ip netblock|dkim domain)\b.{0,300}has been blocked|your ip address has been blocked|your email address is blocked due to poor reputation|your email was rejected due to having a domain present in the spamhaus dbl|recipient address rejected: blocked using \S|transaction failed.{0,60}reject due to policy restrictions|email rejected due to security policies|that domain isn\'t in my list of allowed rcpthosts/i', $text)
+                        ||
+                        (\preg_match('/(?<![\d.])5\.7\.26(?!\.?\d)/', $diag_code) && \preg_match('/this message does not pass authentication checks.{0,600}the message has been blocked/i', $text))
+                        ||
+                        (\preg_match('/(?<![\d.])5\.7\.(?:27|29|30|32)(?!\.?\d)/', $diag_code) && \preg_match('/your email has been blocked because/i', $text))
+                    )
+                    &&
+                    !\preg_match('/(?<![\d.])5\.(?:1\.1|1\.10|2\.1)(?!\.?\d)/', $diag_code)
+                    &&
+                    !\preg_match('/user unknown|no such user|invalid recipient|does not exist|\b(?:user|account|mailbox)\b.{0,60}\b(?:inactive|suspended)\b|\b(?:inactive|suspended) (?:user|account|mailbox)\b|\bmailbox\b.{0,60}\b(?:not found|unavailable|disabled)\b|\b(?:unavailable|disabled) mailbox\b|\b(?:user|account|mailbox|recipient)\b.{0,60}\blocked\b|\blocked (?:user|account|mailbox|recipient)\b|\b(?:user|account|mailbox|recipient)\b(?:(?!\byour |\brejected:)[^.]|\.(?=\w)){0,60}\bblocked\b|\bblocked:? (?:user|account|mailbox|recipient)\b/i', (string) \preg_replace('/\s*[<(\[]?[^\s<>()\[\],:;=]+@[\w-]+(?:\.[\w-]+)*[>)\]]?:?\s*/', ' ', $text))
+                    &&
+                    // the Diagnostic-Code belongs to the returned recipient
+                    \preg_match('/^(?:Original|Final)-Recipient:.*?(?=\n[ \t\r]*\n|\z)/ims', $dsn_report, $match)
+                    &&
+                    \stripos($match[0], "\nDiagnostic-Code:" . \rtrim($diag_code)) !== false
+                    &&
+                    \stripos(\str_replace('"', '', $match[0]), $result['email']) !== false
+                    &&
+                    \preg_match_all('/^Final-Recipient:/im', $match[0]) < 2;
+                }
+
                 /* rule: full
                  * sample:
                  *   Diagnostic-Code: X-Postfix; me.domain.com platform: said: 552 5.2.2 Over
@@ -789,6 +828,17 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
                 elseif (\preg_match('/recipient\s+address\s+rejected:\s+(?:greylist|unverified\s+address|[^:]{0,80}\(greylisted\))/i', $diag_code)) {
                     $result['rule_cat'] = 'defer';
                     $result['rule_no'] = '0261';
+                } /* rule: antispam, the sender was rejected, not the recipient
+                 * sample 1:
+                 *   Diagnostic-Code: smtp; 550-5.7.1 Our system has detected an unusual rate of unsolicited mail originating from your IP address. To protect our users from spam, mail sent from your IP address has been blocked.
+                 * sample 2:
+                 *   Diagnostic-Code: smtp; 550-Verification failed for <xxxxx@yourdomain.com> 550-No Such User Here 550 Sender verify failed
+                 * sample 3:
+                 *   Diagnostic-Code: SMTP; 553 sorry, that domain isn't in my list of allowed rcpthosts (#5.7.1)
+                 */
+                elseif ($sender_rejected) {
+                    $result['rule_cat'] = 'antispam';
+                    $result['rule_no'] = '0262';
                 } /* rule: unknown
          * sample:
          *   Diagnostic-Code: X-Notes; User xxxxx (xxxxx@yourdomain.com) not listed in public Name & Address Book
