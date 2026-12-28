@@ -283,9 +283,9 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
                 0,
                 1,
                 0,
-                '0013',
-                'unknown',
-                'hard',
+                '0267',
+                'full',
+                'soft',
                 'ilzeB@lvaei.lv',
             ],
             'bounce-email/tt_bounce_14.txt' => [
@@ -305,7 +305,7 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
                 0,
                 1,
                 0,
-                '0254',
+                '0255',
                 'unknown',
                 'hard',
                 'info@rimibaltic.com',
@@ -316,7 +316,7 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
                 0,
                 1,
                 0,
-                '0182',
+                '0105',
                 'full',
                 'soft',
                 'notikums@tv5.lv',
@@ -372,7 +372,7 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
                 0,
                 1,
                 0,
-                '0236',
+                '0143',
                 'unknown',
                 'hard',
                 'Rihards_Freimanis@exigengroup.com',
@@ -1626,12 +1626,12 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             }
         }
 
-        // no broad rule removes the recipient here, so the report stays unrecognized
+        // no broad rule removes the recipient here, only the code counts
         foreach ([
             "550-5.7.1 this message is likely suspicious due to the very low\r\n 550 5.7.1 reputation of the sending IP address.",
             "550-5.7.26 Unauthenticated email from example.com is not accepted due to domain's DMARC policy.",
         ] as $text) {
-            $this->assertRule('0000', 'unrecognized', 0, $this->dsnRules($text), $text);
+            $this->assertRule('0269', 'antispam', 0, $this->dsnRules($text), $text);
         }
     }
 
@@ -1741,17 +1741,20 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             // two codes for one recipient
             $result = \bmhDSNRules('', $mta . $jane . $sender . $dead);
 
-            static::assertSame([$ruleNo, \in_array($ruleNo, ['0143', '0208'], true) ? 1 : 0], [$result['rule_no'], $result['remove']], $text);
+            // the two codes are contradictory
+            $expected = $ruleNo === '0000' && \strpos($text, '5.7.') !== false ? '0269' : $ruleNo;
+
+            static::assertSame([$expected, \in_array($ruleNo, ['0143', '0208'], true) ? 1 : 0], [$result['rule_no'], $result['remove']], $text);
         }
     }
 
     public function testOtherTextsKeepTheirResult()
     {
         foreach ([
-            '550 5.7.1 Your email has been blocked because of its content' => ['0000', 'unrecognized', 0],
+            '550 5.7.1 Your email has been blocked because of its content' => ['0269', 'antispam', 0],
             '550 5.7.1 Your IP address has been blocked because reverse DNS was not found' => ['0262', 'antispam', 0],
             '550 5.7.1 Recipient address rejected: blocked using zen.spamhaus.org, PTR not found' => ['0262', 'antispam', 0],
-            '550 5.7.1 Your domain has been blocked by user' => ['0000', 'unrecognized', 0],
+            '550 5.7.1 Your domain has been blocked by user' => ['0269', 'antispam', 0],
             '550 5.2.1 The account is closed and has been blocked' => ['0228', 'inactive', 1],
             '550 <jane@example.net>: mailbox is blocked' => ['0228', 'inactive', 1],
             '550 <jane@example.net>: User status is locked.' => ['0228', 'inactive', 1],
@@ -1919,14 +1922,14 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
         // [Status, Diagnostic-Code, does the code say that the address is dead?]
         $codes = [
             ['5.0.0', '550 %s', false],
-            ['5.0.0', '550 5.7.1 %s', false],
-            ['5.3.4', '552 5.3.4 %s', false],
+            ['5.0.0', '550 5.7.1 %s', false, ['0269', 'antispam']],
+            ['5.3.4', '552 5.3.4 %s', false, ['0268', 'oversize']],
             ['5.0.0', '550 %s, see 5.1.1', false],
             ['5.0.0', '550 5.1.11 %s', false],
             // not in the list of codes
             ['5.1.0', '550 5.1.0 %s', false],
             ['5.1.4', '550 5.1.4 %s', false],
-            ['5.2.2', '552 5.2.2 %s', false],
+            ['5.2.2', '552 5.2.2 %s', false, ['0267', 'full']],
             ['5.4.4', '550 5.4.4 %s', false],
             ['5.0.0', '550 %s 1550 5.1.1', false],
             ['5.1.1', '550 %s', true],
@@ -1950,7 +1953,8 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
                     // the next rule has the same number and keeps the recipient
                     $this->assertRule('0119', 'delayed', 0, $result, $ruleNo . ': ' . $code[0] . ' ' . $code[1]);
                 } else {
-                    $this->assertRule('0000', 'unrecognized', 0, $result, $ruleNo . ': ' . $code[0] . ' ' . $code[1]);
+                    $kept = $code[3] ?? ['0000', 'unrecognized'];
+                    $this->assertRule($kept[0], $kept[1], 0, $result, $ruleNo . ': ' . $code[0] . ' ' . $code[1]);
                 }
             }
 
@@ -1960,26 +1964,27 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
 
         // [Status, Diagnostic-Code, message text]
         foreach ([
-            ['5.0.0', 'smtp; 550 5.7.1 Access denied', ''],
             ['5.0.0', 'smtp; 554 Message refused', ''],
             ['5.0.0', 'smtp; 554 Transaction failed', ''],
-            ['5.0.0', 'smtp; 550 5.7.1 Contact abuse@example.net', ''],
             ['5.0.0', 'smtp; connect to 192.0.2.1: No route to host', ''],
-            ['5.0.0', 'smtp; 552 5.3.4 Message size exceeds fixed limit', '554 5.0.0 Service unavailable'],
         ] as $report) {
             $this->assertRule('0000', 'unrecognized', 0, $this->dsnReport($report[0], $report[1], $report[2]), \implode(' | ', $report));
         }
+
+        $this->assertRule('0269', 'antispam', 0, $this->dsnReport('5.0.0', 'smtp; 550 5.7.1 Access denied', ''), 'Access denied');
+        $this->assertRule('0269', 'antispam', 0, $this->dsnReport('5.0.0', 'smtp; 550 5.7.1 Contact abuse@example.net', ''), 'Contact');
+        $this->assertRule('0268', 'oversize', 0, $this->dsnReport('5.0.0', 'smtp; 552 5.3.4 Message size exceeds fixed limit', '554 5.0.0 Service unavailable'), 'size');
 
         $this->assertRule('0189', 'unknown', 1, $this->dsnRules('550 5.1.1 Access denied'), '5.1.1');
         $this->assertRule('0189', 'unknown', 1, $this->dsnRules('550 5.7.505 Access denied, banned recipient'), '5.7.505');
 
         // Exchange has no Diagnostic-Code
         $this->assertRule('0176', 'other', 1, $this->dsnReport('5.1.1', '', $rules['0176'][2]), 'Exchange, 5.1.1');
-        $this->assertRule('0000', 'unrecognized', 0, $this->dsnReport('5.2.2', '', $rules['0176'][2]), 'Exchange, 5.2.2');
+        $this->assertRule('0267', 'full', 0, $this->dsnReport('5.2.2', '', $rules['0176'][2]), 'Exchange, 5.2.2');
 
         // without a Diagnostic-Code only the Status counts, not the codes in the message text
         $message = "550 5.1.1 Service unavailable\n";
-        $this->assertRule('0000', 'unrecognized', 0, $this->dsnReport('5.3.4', '', $message), $message);
+        $this->assertRule('0268', 'oversize', 0, $this->dsnReport('5.3.4', '', $message), $message);
         $this->assertRule('0214', 'unknown', 1, $this->dsnReport('5.1.1', '', $message), $message);
 
         // the better rule is not hidden anymore
@@ -1991,30 +1996,30 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
     {
         // the words stand in the text, but it does not say that the recipient is dead
         foreach ([
-            '550 5.7.1 Your address is not whitelisted' => '0000',
-            '550 5.7.1 Invalid SPF record for the domain of your address' => '0000',
-            '550 5.7.1 <jane@example.net>: Invalid SPF record for the domain of your address' => '0000',
-            '550 5.7.1 No valid PTR record for the address 192.0.2.1' => '0000',
-            '550 5.7.1 Unknown sender address' => '0000',
-            '550 5.7.1 <jane@example.net>: Unknown sender address' => '0000',
-            '550 5.7.1 Sender address unknown' => '0000',
+            '550 5.7.1 Your address is not whitelisted' => '0269',
+            '550 5.7.1 Invalid SPF record for the domain of your address' => '0269',
+            '550 5.7.1 <jane@example.net>: Invalid SPF record for the domain of your address' => '0269',
+            '550 5.7.1 No valid PTR record for the address 192.0.2.1' => '0269',
+            '550 5.7.1 Unknown sender address' => '0269',
+            '550 5.7.1 <jane@example.net>: Unknown sender address' => '0269',
+            '550 5.7.1 Sender address unknown' => '0269',
             '550 5.7.1 Sender address rejected.' => '0259',
             '550 5.7.25 Client host rejected, address not found in DNS' => '0102',
-            '550 5.7.25 IP address not found in reverse DNS' => '0000',
-            '550 5.7.1 <jane@example.net>: Recipient address rejected: Too many messages' => '0000',
-            '550 5.7.1 Bad reputation of your address' => '0000',
-            '550 5.7.1 Email restricted by content policy' => '0000',
-            '550 5.7.1 Email with this attachment is not allowed' => '0000',
-            '550 5.7.1 Message to user rejected, unknown reason' => '0000',
+            '550 5.7.25 IP address not found in reverse DNS' => '0269',
+            '550 5.7.1 <jane@example.net>: Recipient address rejected: Too many messages' => '0269',
+            '550 5.7.1 Bad reputation of your address' => '0269',
+            '550 5.7.1 Email restricted by content policy' => '0269',
+            '550 5.7.1 Email with this attachment is not allowed' => '0269',
+            '550 5.7.1 Message to user rejected, unknown reason' => '0269',
             '550 Your account has been suspended for sending spam' => '0000',
-            '550 5.7.1 <news@example.com> does not exist, user' => '0000',
+            '550 5.7.1 <news@example.com> does not exist, user' => '0269',
             '550 Superuser disabled' => '0000',
-            '550 5.7.1 <account%unknown%x@example.org>: Sender not permitted' => '0000',
-            '550 5.7.1 Invalid User-Agent' => '0000',
-            '550 5.7.1 IP-address not found' => '0000',
-            '550 5.7.1 non-recipient rejected' => '0000',
+            '550 5.7.1 <account%unknown%x@example.org>: Sender not permitted' => '0269',
+            '550 5.7.1 Invalid User-Agent' => '0269',
+            '550 5.7.1 IP-address not found' => '0269',
+            '550 5.7.1 non-recipient rejected' => '0269',
             '550 User joe unknown' => '0000',
-            "5.1.0 - Unknown address error 550-'5.7.1 <jane@example.net>... Access denied' (delivery attempts: 0)" => '0000',
+            "5.1.0 - Unknown address error 550-'5.7.1 <jane@example.net>... Access denied' (delivery attempts: 0)" => '0269',
             // from the comments of the rules 0202, 0220 and 0209
             '550-"The recipient cannot be verified.  Please check all recipients of this' => '0000',
             '550 This account is not allowed...jane@example.net' => '0000',
@@ -2110,11 +2115,11 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             ['5.1.7', 'smtp; 501 5.1.7 Invalid address', '0264'],
             ['5.0.0', 'smtp; 501 5.1.7 Invalid address', '0264'],
             ['5.1.7', 'smtp; 501 Invalid address', '0264'],
-            ['5.1.7', 'smtp; 550 5.1.7 Sender mailbox unavailable', '0000'],
+            ['5.1.7', 'smtp; 550 5.1.7 Sender mailbox unavailable', '0264'],
             ['5.1.8', 'smtp; 550-5.1.8 Mailbox unavailable', '0264'],
             ['5.0.0', 'smtp; host mx.example.net[192.0.2.3] said: 550 5.1.8 User unknown', '0264'],
             ['5.0.0', 'smtp; 550 User unknown (#5.1.8)', '0264'],
-            ['5.1.7', 'smtp; 550 5.1.7 Access denied', '0000'],
+            ['5.1.7', 'smtp; 550 5.1.7 Access denied', '0264'],
             // contradictory codes
             ['5.1.1', 'smtp; 550 5.1.7 User unknown', '0264'],
             ['5.1.8', 'smtp; 550 5.1.1 User unknown', '0264'],
@@ -2329,7 +2334,7 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
 
         // "Access denied" alone says nothing about the recipient (the rule for bodies is not changed)
         $text = '550 5.7.1 Access-Denied-XM.SSR-001';
-        $this->assertRule('0000', 'unrecognized', 0, $this->dsnRules($text), $text);
+        $this->assertRule('0269', 'antispam', 0, $this->dsnRules($text), $text);
         $this->assertRule('0048', 'unknown', 1, \bmhBodyRules($this->bounceBody($text), ''), $text);
 
         $text = '450 4.1.1 <jane@example.net>: Recipient address rejected: undeliverable address: mailbox does not exist';
@@ -2361,6 +2366,257 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
                 static::assertSame('jane@example.net', $result['email'], $wrapped);
             }
         }
+    }
+
+    public function testCodeOrKnownDomainTextIsEnough()
+    {
+        // [Status, Diagnostic-Code, rule_no, remove]
+        foreach ([
+            ['5.1.1', 'smtp; 550 5.1.1 RESOLVER.ADR.RecipNotFound; not found', '0265', 1],
+            ['5.0.0', 'smtp; 550 5.1.10 not here', '0265', 1],
+            ['5.0.0', 'smtp; 550 5.1.2 no', '0265', 1],
+            ['5.0.0', 'smtp; 501 5.1.3 no', '0265', 1],
+            ['5.0.0', 'smtp; 550 5.1.6 recipient no longer on server: jane@example.net', '0265', 1],
+            ['5.0.0', 'smtp; 525 5.7.13 no', '0265', 1],
+            ['5.0.0', 'smtp; host mx.example.net[192.0.2.3] said: 550 5.7.505 no', '0265', 1],
+            ['5.1.1', '', '0265', 1],
+            // no code where the answer starts
+            ['5.0.0', 'smtp; 550 No permit, see 5.1.1', '0000', 0],
+            // the answer counts, not the Status
+            ['5.1.1', 'smtp; 550 no', '0000', 0],
+            // contradictory codes
+            ['5.1.1', 'smtp; 550 5.1.1 5.7.1 no', '0269', 0],
+            ['5.0.0', 'smtp; 550 5.1.1 no, 550 5.4.1 no', '0000', 0],
+            // a mailbox that gets too many mails
+            ['5.2.1', 'smtp; 550-5.2.1 The user you are trying to contact is receiving mail at a rate that', '0000', 0],
+            // about the server of the sender
+            ['5.1.1', 'smtp; 550 5.1.1 <jane@example.net> - 203.0.113.222 has sent to too many recipients this hour.', '0000', 0],
+            ['5.1.1', 'smtp; 550 5.1.1 no, 2001:db8:0:1::25 has sent to too many recipients', '0000', 0],
+            ['5.1.1', 'smtp; 550 5.1.1 <jane@example.net> [IPv6:2001:db8::25] has sent to too many recipients', '0000', 0],
+            ['5.1.1', 'smtp; 550 5.1.1 no, too many mails from 203.0.113.222.', '0000', 0],
+            // other codes keep the recipient
+            ['5.0.0', 'smtp; 550 4.1.1 no', '0263', 0],
+            ['4.1.1', 'smtp; 550 5.1.1 no', '0263', 0],
+            ['5.0.0', 'smtp; 550 5.1.8 no', '0264', 0],
+            ['5.0.0', 'smtp; 552 5.2.2 no', '0267', 0],
+            ['5.0.0', 'smtp; 552 5.2.3 no', '0268', 0],
+            ['5.0.0', 'smtp; 552 5.3.4 no', '0268', 0],
+            ['5.0.0', 'smtp; 550 5.7.1 no', '0269', 0],
+            // new clear texts
+            ['5.0.0', 'X-Notes; User jane (jane@example.net) not listed in Domino Directory', '0103', 1],
+            ['5.0.0', 'smtp; 550 5.0.0 invalid domain name', '0000', 0],
+            ['5.0.0', 'smtp; 550 we do not know what an unknown host is', '0000', 0],
+        ] as $report) {
+            $result = $this->dsnReport($report[0], $report[1], '');
+
+            static::assertSame([$report[2], $report[3]], [$result['rule_no'], $result['remove']], \implode(' | ', $report));
+        }
+
+        foreach ($this->deadDomainTexts() as $text => $ruleNo) {
+            foreach (['%s', '550 %s', '550 5.4.4 %s', "550 no\r\n 554 <jane@example.net>: 550 %s", 'host mx.example.net[192.0.2.3] said: %s', "host mx.example.net[192.0.2.3] said:\r\n    550 %s", "550 5.4.4\r\n\t%s"] as $answer) {
+                $answer = \sprintf($answer, $text);
+
+                $this->assertRule($ruleNo, 'dns_unknown', 1, $this->dsnRules($answer), $answer);
+            }
+
+            // all of these texts also count in a mail without a report, but not if the failure is temporary
+            $this->assertRule($ruleNo, 'dns_unknown', 1, $this->bounce('<jane@example.net>: ' . $text), $text);
+            $this->assertRule('0263', 'defer', 0, $this->bounce('<jane@example.net>: 450 ' . $text), $text);
+            $this->assertRule('0000', 'unrecognized', 0, $this->bounce('<jane@example.net>: ' . $text, 'Jane <jane@example.net>'), $text);
+        }
+
+        $this->assertRule('0266', 'dns_unknown', 1, $this->dsnRules('550 5.4.4 Invalid domain'), 'Invalid domain');
+
+        // these texts are about the sender or its server
+        foreach ([
+            '517 Domain does not exist: example.com.' => '0000',
+            '550 <news@example.com>: domain does not exist' => '0000',
+            '550 <news@example.com>... No such domain' => '0000',
+            '550 Invalid sender: domain does not exist' => '0000',
+            '501 MAIL FROM: invalid domain' => '0000',
+            '501 5.5.4 HELO: invalid domain' => '0000',
+            '550 unknown host' => '0000',
+            "550 <news@example.com>:\r\n    domain does not exist" => '0000',
+            "550-Verification failed for <news@example.com>\r\n    550-an MX or SRV record indicated no SMTP service\r\n    550 Sender verify failed" => '0000',
+            "550-Sender rejected: <news@example.com>\r\n    550 Domain does not exist" => '0000',
+            "550 Sender\r\n    domain does not exist" => '0000',
+            "550 Invalid sender:\r\n    domain does not exist" => '0000',
+            "550 The Sender's\r\n    Domain does not exist" => '0000',
+            "550 Refused:\r\n    Domain does not exist" => '0000',
+            "550-Your address was rejected because the\r\n    domain of it is not valid\r\n    550 No such domain" => '0000',
+            '550 Domain does not exist (in reply to MAIL FROM command)' => '0000',
+            ">>> MAIL From:<news@example.com>\r\n <<< 550 No such domain" => '0000',
+            '550 5.7.1 Access denied: unknown host [203.0.113.5]' => '0269',
+            '550 5.7.1 No such domain' => '0269',
+        ] as $text => $ruleNo) {
+            foreach ([$this->dsnRules($text), $this->bounce('<jane@example.net>: ' . $text)] as $result) {
+                static::assertSame([$ruleNo, 0], [$result['rule_no'], $result['remove']], $text);
+            }
+        }
+
+        // a delivery that did not fail
+        static::assertSame('0110', \bmhDSNRules('', "Final-Recipient: rfc822; jane@example.net\nAction: delayed\nDiagnostic-Code: smtp; 550 5.1.1 no\n")['rule_no']);
+    }
+
+    public function testRecipientOfABounceWithoutReport()
+    {
+        $server = 'Mail Delivery System <MAILER-DAEMON@mx.example.com>';
+
+        // [text, address, rule_no, remove]
+        foreach ([
+            // the answer about another recipient never counts
+            ["<jane@example.net>: 550 5.1.1 no\n<joe@example.org>: 550 5.7.1 no", 'jane@example.net', '0265', 1],
+            ["<joe@example.org>: 550 5.7.1 no\n<jane@example.net>: 550 5.1.1 no", 'joe@example.org', '0269', 0],
+            ["550 5.7.1 <jane@example.net>... Message content refused\n550 5.1.1 <bob@example.net>... sorry", 'jane@example.net', '0269', 0],
+            ["550 5.1.1 <bob@example.net>... sorry\n550 5.7.1 <jane@example.net>... Message content refused", 'bob@example.net', '0265', 1],
+            ["\"jane@example.net\":\nuser unknown\n\"bob@example.net\":\nmailbox full", 'jane@example.net', '0236', 1],
+            ["<joe@example.org>: 450 4.2.0 no\n<jane@example.net>: 550 user unknown", 'jane@example.net', '0236', 1],
+            ["<joe@example.org>: 550 5.7.1 no\n<jane@example.net>: 450 4.1.1 user unknown", 'joe@example.org', '0269', 0],
+            ["<joe@example.org>: 550 5.1.1 no\n<jane@example.net>: 450 4.1.1 user unknown", 'joe@example.org', '0265', 1],
+            ["  joe@example.org\n    SMTP error from remote mail server after RCPT TO:<joe@example.org>:\n    host mx [192.0.2.7]: 452 4.2.2 Mailbox full\n  jane@example.net\n    SMTP error from remote mail server after RCPT TO:<jane@example.net>:\n    host mx [192.0.2.7]: 550 5.1.1 User unknown", 'jane@example.net', '0236', 1],
+            ["<jane@example.net>:\n192.0.2.9 does not like recipient.\nRemote host said: 550 5.1.10 no\nGiving up on 192.0.2.9.", 'jane@example.net', '0265', 1],
+            // the reason stands before the address
+            ["Your message:\n   From:    news@example.com\n\n550 5.1.1 User unknown\n\nThe following recipients were affected:\n    jane@example.net\n\nOriginal Sender: <news@example.com>", 'jane@example.net', '0128', 1],
+            ["Invalid final delivery userid: Jane@example.net\n\nOriginal message follows.\n\nMessage-Id: <1@example.com>\nTo: <jane@example.org>\nFrom: \"News\" <news@example.com>", 'Jane@example.net', '0233', 1],
+            // a delivery report in the text
+            ["Could not deliver to:\njane@example.net\n\nAction: failed\nFinal-Recipient: rfc822; jane@example.net\nDiagnostic-Code: smtp; 550 5.2.1 <other@example.net>... User Unknown\nStatus: 5.2.1", 'jane@example.net', '0125', 1],
+            ['{"bouncedRecipients":[{"emailAddress":"jane@example.net","status":"5.1.1","diagnosticCode":"smtp; 550 5.1.1 user unknown"}],"mail":{"source":"news@example.org"}}', 'jane@example.net', '0125', 1],
+            // an address, but no reason
+            ["Delivery failed: jane@example.net\n554 5.4.14 Hop count exceeded", 'jane@example.net', '0000', 0],
+            ["554 5.4.14 Hop count exceeded\n\nDelivery to the following recipient failed permanently:\n\n    jane@example.net\n", 'jane@example.net', '0000', 0],
+            ["Delivery to the following recipients failed.\n\n   jane@example.net\n   joe@example.org\n", 'jane@example.net', '0013', 1],
+            ["Delivery to the following recipients failed permanently:\n\n   jane@example.net\n   joe@example.org\n", 'jane@example.net', '0998', 1],
+            // unusual addresses are not cut
+            ["<o'brien@example.net>: 550 5.1.1 User unknown", "o'brien@example.net", '0236', 1],
+            ["'jane@example.net': 550 5.1.1 no", 'jane@example.net', '0265', 1],
+            ['<jane=example.net@lists.example.org>: 550 5.1.1 no', 'jane=example.net@lists.example.org', '0265', 1],
+            ['<a|b*c{d}@my_host.example.net>: 550 5.1.1 no', 'a|b*c{d}@my_host.example.net', '0265', 1],
+            ['<jane@[192.0.2.1]>: 550 5.1.1 no', 'jane@[192.0.2.1]', '0265', 1],
+            ['<"jane."@example.net>: 550 5.1.1 no', '"jane."@example.net', '0265', 1],
+            ["Your message to \u{201c}jane@example.net\u{201d} could not be delivered.\n550 5.1.1 no", 'jane@example.net', '0265', 1],
+            ["Your message to jane@example.net\u{a0}could not be delivered.\n550 5.1.1 no", 'jane@example.net', '0265', 1],
+            ["\u{6536}\u{4ef6}\u{4eba}\u{ff1a}jane@example.net\u{ff09}\n550 5.1.1 no", 'jane@example.net', '0265', 1],
+            ["Ihre Nachricht an \x84jane@example.net\x93 konnte nicht zugestellt werden:\n550 5.1.1 no", 'jane@example.net', '0265', 1],
+            ["\x1b\$B08L>\x1b(Bjane@example.net\n550 5.1.1 no", 'jane@example.net', '0265', 1],
+            // an address that was forwarded
+            ["  jane@example.net\n    (generated from joe@example.org)\n    an MX or SRV record indicated no SMTP service", 'jane@example.net', '0266', 1],
+            ["Delivery to the following recipients failed.\n\n   jane@example.net\n\n550-5.2.1 The user you are trying to contact is receiving mail too quickly.", 'jane@example.net', '0000', 0],
+            ["<jane.long-=\nname@example.net>: 550 5.1.1 no", 'jane.long-name@example.net', '0265', 1],
+            // a long original mail without header lines behind the answer
+            ["<jane@example.net>: 450 4.1.1 User unknown\n" . \str_repeat("> Lorem ipsum dolor sit amet, consectetur\n", 1000), 'jane@example.net', '0263', 0],
+            ["<jane@example.net>: 550 5.1.1 no\n" . \str_repeat("> Lorem ipsum dolor sit amet, consectetur\n", 1000), 'jane@example.net', '0265', 1],
+            // only the sender, a contact or the text of the original mail: nobody knows who is meant
+            ["A message from news@example.com could not be delivered.\n550 5.1.1 User unknown", '', '0236', 0],
+            ["Unknown user.\nPlease contact postmaster@example.org", '', '0249', 0],
+            ["550 5.1.1 User unknown\n\nReceived: from mx.example.com\nTo: jane@example.net\n\nBest regards\ninfo@example.com", '', '0236', 0],
+            ["Reason: User unknown\n\n----- Original message -----\nTo: jane@example.net\nSubject: Offer\n\nBest regards\ninfo@example.org", '', '0236', 0],
+            ["550 5.1.1 no such user\nwrite to one@example.org or two@example.org", '', '0000', 0],
+            // a mail to the own address, and a named postmaster
+            ["RCPT TO:<news@example.com>\n550 5.1.1 User unknown", 'news@example.com', '0236', 1],
+            ['<postmaster@example.net>: 550 5.1.1 no', 'postmaster@example.net', '0265', 1],
+            ["Your message to jane@example.net could not be delivered.\n\nReason: 550 5.1.1 User unknown\n\nQuestions? Write to:\nhelpdesk@example.org", 'jane@example.net', '0236', 1],
+            // temporary
+            ["Your mail to jane@example.net failed.\n450 4.1.1 User unknown", 'jane@example.net', '0263', 0],
+            [">>> RCPT To:<jane@example.net>\n<<< 451 mailbox not available", 'jane@example.net', '0263', 0],
+            ["  Recipient address: jane@example.net\n  Diagnostic code: smtp;450 mailbox unavailable", 'jane@example.net', '0263', 0],
+            ["jane@example.net<mailto:jane@example.net>\nRemote Server returned '450 mailbox unavailable'", 'jane@example.net', '0263', 0],
+            ["Your message has been\ndelayed.\n\n<jane@example.net>: 550 5.1.1 no", 'jane@example.net', '0263', 0],
+            ["Failed address: jane@example.net\n--> RCPT To:<jane@example.net>\n<-- 450 No such user here", 'jane@example.net', '0263', 0],
+            ["Your message to jane@example.net could not be delivered.\nThe server said \u{201c}450 mailbox unavailable\u{201d}", 'jane@example.net', '0263', 0],
+            ['<jane@example.net>: host mx.example.net[192.0.2.7] said: 460 mailbox unavailable', 'jane@example.net', '0263', 0],
+            // other numbers are no reply code
+            ["<jane@example.net>: User unknown\n\nExample Inc.\n400 Main Street", 'jane@example.net', '0236', 1],
+            ["Your message to jane@example.net could not be delivered: User unknown\n\nHelpdesk: 415-555-1234", 'jane@example.net', '0236', 1],
+            ["Your message to jane@example.net could not be delivered: User unknown\n\nHelpdesk: \u{201c}415-555-1234\u{201d}", 'jane@example.net', '0236', 1],
+            ["Your message to jane@example.net could not be delivered.\nReason: User unknown\nMessage size: 432 KB", 'jane@example.net', '0236', 1],
+            ["Delivery to the following recipient failed permanently:\n\n    jane@example.net\n\nReason: SMTP error 5.1.1", 'jane@example.net', '0998', 1],
+            // the original mail is a delivery report, too
+            ["<jane@example.net>: 550 5.1.1 no\n\nReturn-Path: <>\n\nFinal-Recipient: rfc822; joe@example.org\nAction: failed\nDiagnostic-Code: smtp; 550 5.1.1 no", 'jane@example.net', '0265', 1],
+            ['450 <jane@example.net>... Mailbox unavailable', 'jane@example.net', '0263', 0],
+            ['450 4.1.1 <jane@example.net>... User unknown', 'jane@example.net', '0263', 0],
+            ["Your message has not yet been delivered to\n  jane@example.net\nDelay reason: mailbox unavailable", 'jane@example.net', '0263', 0],
+            ["Your message to <jane@example.net> is delayed\n550 User unknown", 'jane@example.net', '0263', 0],
+            ["jane@example.net: No MX found for domain\nPlease note that this is only a temporary failure report.", 'jane@example.net', '0263', 0],
+        ] as $bounce) {
+            foreach (["\n", "\r\n"] as $newLine) {
+                $text = \str_replace("\n", $newLine, $bounce[0]);
+                $result = $this->bounce($text, $server);
+
+                static::assertSame(\array_slice($bounce, 1), [$result['email'], $result['rule_no'], $result['remove']], $text);
+            }
+        }
+
+        // only a mail server can say that a recipient is dead
+        foreach ([
+            'my old mailbox is closed, please use new@example.net' => '0000',
+            "This address no longer exists.\nnew@example.net" => '0000',
+            "This is an automated response. I have left the company and this mailbox is disabled. Please write to\n\nnew@example.net" => '0167',
+            '<jane@example.net>: 550 5.1.1 no' => '0000',
+            'The user jane does not exist any more. Please use new@example.net instead.' => '02361',
+            'This address no longer accepts mail. Please write to new@example.net' => '0235',
+            'There is no mailbox for me here anymore, please use new@example.net' => '0157',
+            'I am now an unknown user at my old company. Please write to: new@example.net' => '0249',
+        ] as $text => $ruleNo) {
+            foreach (['Jane <jane@example.net>', '"MAILER-DAEMON" <jane@example.net>', ''] as $from) {
+                $result = $this->bounce($text, $from);
+
+                static::assertSame([$ruleNo, 0], [$result['rule_no'], $result['remove']], $from . $text);
+            }
+
+            // as before without the header
+            $result = \bmhBodyRules($text, '');
+
+            static::assertSame([$ruleNo, 0], [$result['rule_no'], $result['remove']], $text);
+        }
+
+        // a temporary code never removes, also if it is not clear who sent the mail
+        $text = "Your mail to jane@example.net failed.\n450 4.1.1 User unknown";
+        foreach ([\bmhBodyRules($text, ''), $this->bounce($text, 'noreply@example.org')] as $result) {
+            static::assertSame(['0263', 0], [$result['rule_no'], $result['remove']], $text);
+        }
+
+        // the rule finds our own address
+        $text = "Thank you for your mail to news@example.com. There is no mailbox for jane any more, please write to\n\nnew@example.net";
+        $result = $this->bounce($text, 'Jane <jane@example.net>');
+
+        static::assertSame(['', 0], [$result['email'], $result['remove']], $text);
+
+        foreach (['MAILER-DAEMON@example.com', 'Postmaster <postmaster@example.com>', 'post_master@example.com', '<>', 'Mail Delivery Subsystem <bounces@example.com>'] as $from) {
+            static::assertSame('0265', $this->bounce('<jane@example.net>: 550 5.1.1 no', $from)['rule_no'], $from);
+        }
+    }
+
+    /**
+     * @return array<string, string> the text and its rule
+     */
+    private function deadDomainTexts(): array
+    {
+        return [
+            'Host unknown' => '0130',
+            '... unknown host' => '0266',
+            'No such domain.' => '0266',
+            'Domain does not exist' => '0266',
+            'Illegal host/domain name found' => '0266',
+            'Host does not accept mail' => '0266',
+            "Sorry, I couldn't find any host named example.net. (#5.4.4)" => '0266',
+            "Sorry, I couldn't find a mail exchanger or IP address. (#5.4.4)" => '0266',
+            'DNS lookup failure: host example.net not found' => '0266',
+            'No MX found for domain' => '0266',
+            'No mx record found for domain=example.net' => '0266',
+            'an MX or SRV record indicated no SMTP service' => '0266',
+        ];
+    }
+
+    /**
+     * @return array the result for a mail without a delivery report
+     */
+    private function bounce(string $text, string $from = 'MAILER-DAEMON@mx.example.com'): array
+    {
+        $header = \imap_rfc822_parse_headers(($from === '' ? '' : 'From: ' . $from . "\r\n") . "To: news@example.com\r\n\r\n");
+        // no notice for "From: <>" at the end
+        \imap_errors();
+
+        return \bmhBodyRules($text, '', false, $header);
     }
 
     private function dsnRules(string $diagnosticCode): array

@@ -27,7 +27,7 @@
 '---------------------------------------------------------------------------'
 
 /**
- * next rule number (BODY): 0265 <br />
+ * next rule number (BODY): 0270 <br />
  * default category:        unrecognized: <br />
  * default rule no.:        0000 <br />
  */
@@ -68,11 +68,12 @@ $bmh_newline = "<br />\n";
  * @param string $body       body of the email
  * @param string $structure  message structure
  * @param bool   $debug_mode show debug info. or not
+ * @param object|null $header the result of imap_headerinfo(), without it fewer bounces are recognized
  *
  * @return array $result an array include the following fields: 'email', 'bounce_type','remove','rule_no','rule_cat'
  *               if we could NOT detect the type of bounce, return rule_no = '0000'
  */
-function bmhBodyRules($body, /** @noinspection PhpUnusedParameterInspection */ $structure, $debug_mode = false): array
+function bmhBodyRules($body, /** @noinspection PhpUnusedParameterInspection */ $structure, $debug_mode = false, $header = null): array
 {
     global $rule_categories;
     global $bmh_newline;
@@ -546,6 +547,76 @@ function bmhBodyRules($body, /** @noinspection PhpUnusedParameterInspection */ $
         }
     }
 
+    // ======= the recipient and what the mail server said about it ======
+    // the bounce goes to the sender of the original mail
+    $sender = isset($header->to[0]->mailbox, $header->to[0]->host) ? $header->to[0]->mailbox . '@' . $header->to[0]->host : '';
+    // some rules find "TO:<jane@example.net"
+    $result['email'] = (string) \preg_replace('/^.*\bTO:<?/i', '', $result['email']);
+    $found = \bmhFindRecipient($body, $sender, $result['email']);
+
+    // read the answer about a recipient like a delivery report
+    $read_answer = static function (string $recipient, string $answer): array {
+        return \bmhDSNRules('', 'Final-Recipient: rfc822; ' . $recipient . "\nAction: failed\nDiagnostic-Code: smtp; " . $answer . "\n");
+    };
+
+    // these rules only find an address, but no reason
+    $has_no_reason = \in_array($result['rule_no'], ['0000', '0013', '0998'], true);
+
+    // not known: e.g. the address of the sender or a Message-ID
+    $is_known = \in_array(\strtolower($result['email']), $found['possible'], true);
+    $is_unconfirmed = $is_known && $found['is_shared'] && $rule_categories[$result['rule_cat']]['remove'] === 1;
+    if ($is_unconfirmed && !$has_no_reason && \preg_match('/\w/', $found['answers'][0])) {
+        // several recipients: the text about this one has to say it, too
+        $own_result = \bmhBodyRules($found['recipient'] . ":\n" . $found['answers'][0], $structure, false, $header);
+        $is_confirmed = $own_result['remove'] === 1 || $read_answer($found['recipient'], $found['answers'][0])['remove'] === 1;
+        if (!$is_confirmed) {
+            $is_known = false;
+            $found = \bmhFindRecipient($body, $sender);
+        }
+    }
+    $is_autoreply = $result['rule_cat'] === 'autoreply';
+
+    // only a mail server can say that a recipient is dead, "my old mailbox is closed" in an auto-reply says nothing about the address in it
+    $is_from_server = \preg_match('/^mail delivery/i', $header->from[0]->personal ?? '') === 1
+        || \preg_match('/^(?:mailer-daemon|post_?master|INVALID_ADDRESS)?$/i', $header->from[0]->mailbox ?? '-') === 1;
+    $is_readable = $is_from_server || ($result['rule_no'] !== '0000' && !$is_autoreply);
+
+    // e.g. a notification of Amazon SES, but not "write to new@example.net" in the reply of a person
+    $is_other_address = $found['is_named'] && !\in_array(\strtolower($result['email']), ['', \strtolower($sender)], true);
+
+    // the text can hold a delivery report, else the answer counts; behind the notice it can also be a part of the original mail
+    $report = $found['is_named'] ? $found['notice'] : \str_replace("\r", '', $body);
+    $has_report = \preg_match('/^Final-Recipient:/im', $report) && \preg_match('/^Action:/im', $report);
+    $answer_result = ['rule_no' => '0000', 'remove' => 0, 'action' => '', 'diagnostic_code' => ''];
+    if ($is_readable && $has_report) {
+        $answer_result = \bmhDSNRules('', $report);
+    } elseif ($is_readable && ($is_from_server || $is_known || $is_other_address)) {
+        foreach ($is_from_server ? $found['answers'] : [$found['answers'][0]] as $answer) {
+            $answer_result = \array_merge($read_answer($found['recipient'], $answer), ['email' => $found['recipient']]);
+            if ($answer_result['rule_no'] !== '0000') {
+                break;
+            }
+        }
+    }
+
+    // the mail server still tries it, or the failure is only temporary
+    $temporary_code = '/(?<![\d.#])4(?:\d\d[ -]|\.\d{1,3}\.\d{1,3}(?!\.?\d))/';
+    $is_temporary = $answer_result['rule_no'] === '0263'
+        || ($answer_result['rule_no'] !== '0000' && $answer_result['remove'] === 0 && \preg_match($temporary_code, (string) $answer_result['diagnostic_code']) === 1);
+    $is_delayed = $answer_result['action'] === 'delayed'
+        || \preg_match('/\b(?:is|been)\s+delayed\b|has\s+not\s+yet\s+been\s+delivered|temporary\s+failure\s+report|will\s+(?:keep\s+trying|be\s+retried)|continue\s+to\s+try/i', $found['notice']) === 1;
+
+    $is_unclear = $has_no_reason || $is_autoreply || !$is_known;
+    if ($answer_result['rule_no'] !== '0000' && ($has_report || $is_unclear)) {
+        $result = $answer_result;
+    } elseif ($has_no_reason && \preg_match('/(?<![\d.])5\.(?!(?:1\.(?:1|2|3|6|10)|7\.(?:13|505))(?!\d))\d{1,3}\.\d{1,3}(?!\.?\d)/', \implode(' ', $found['answers']))) {
+        // the code says something else, not that the recipient is dead
+        $result['rule_cat'] = 'unrecognized';
+        $result['rule_no'] = '0000';
+    } elseif ($result['rule_no'] !== '0000' && !$is_known) {
+        $result['email'] = $is_from_server && \count($found['possible']) === 1 ? $found['recipient'] : '';
+    }
+
     if ($result['rule_no'] == '0000') {
         if ($debug_mode) {
             echo 'Body:' . $bmh_newline . $body . $bmh_newline;
@@ -556,9 +627,146 @@ function bmhBodyRules($body, /** @noinspection PhpUnusedParameterInspection */ $
             $result['bounce_type'] = $rule_categories[$result['rule_cat']]['bounce_type'];
             $result['remove'] = $rule_categories[$result['rule_cat']]['remove'];
         }
+        if ($result['email'] === '') {
+            $result['remove'] = 0;
+        }
+        if ($result['remove'] === 1 && ($is_temporary || $is_delayed)) {
+            $result['rule_cat'] = 'defer';
+            $result['rule_no'] = '0263';
+            $result['bounce_type'] = $rule_categories['defer']['bounce_type'];
+            $result['remove'] = $rule_categories['defer']['remove'];
+        }
     }
 
     return $result;
+}
+
+/**
+ * Find the recipient in a bounce without a delivery report, and what the mail server said about it.
+ *
+ * @param string $body   body of the email
+ * @param string $sender address that got the bounce
+ * @param string $email  address that a rule already found
+ *
+ * @return array{recipient: string, answers: string[], is_named: bool, is_shared: bool, possible: string[], notice: string}
+ *               the recipient (empty if it is not clear who it is), the texts about it, if it stands
+ *               where a mail server names a recipient, if there are more of them,
+ *               all addresses that can be the recipient (in lower case)
+ *               and the text without the original mail
+ */
+function bmhFindRecipient($body, $sender = '', $email = ''): array
+{
+    // e.g. o'brien@example.net, but without the quotation marks around it or "SMTP=" before it, and "jane."@example.net
+    $address = '(?:"[^"\s]++"|(?<=<)[^\s<>"\':@]++(?=@[^\s<>]++>)|(?!(?:smtp|to|for|rcpt|recipient|email)=)[^\s<>()\[\]"\':,;=@\\\\|*\/][^\s<>()\[\]":,;@\\\\]*+)@(?:[\w\x80-\xff][\w\x80-\xff-]*+(?:\.[\w\x80-\xff][\w\x80-\xff-]*+)*+|\[[\d.]++\])';
+    $notice = \str_replace("\r", '', (string) $body);
+    // a soft line break of a mail that is not decoded
+    $notice = (string) \preg_replace('/(?<=[^=\s])=\n/', '', $notice);
+    // Japanese text (ISO-2022-JP) is no part of an address
+    $notice = (string) \preg_replace('/\x1b\$[@B][^\x1b]*+\x1b\([BJ]/', '? ', $notice);
+    // typographic punctuation is no part of an address: quotation marks first, then dashes, spaces and the full-width forms
+    $punctuation = \preg_match('//u', $notice)
+        ? ['/\xe2\x80[\x98-\x9f]/' => '"', '/\xc2[\xa0\xab\xbb]|\xe2\x80[\x80-\xbf]|\xe3\x80[\x80-\xbf]|\xef\xbc[\x80-\xbf]/' => ' ']
+        : ['/[\x82\x84\x91-\x94]/' => '"', '/[\x8b\x95-\x97\x9b\xa0\xab\xbb]/' => ' '];
+    $notice = (string) \preg_replace(\array_keys($punctuation), \array_values($punctuation), $notice);
+
+    // a broken mail can start with its own header
+    $notice = \preg_replace('/\A\s*+(?:[\w-]++:[^\n]*+\n(?:[ \t][^\n]*+\n)*+)*?Received:.*?\n\n/is', '', $notice) ?? $notice;
+    // the original mail starts with one of these header lines
+    $header = 'Received|Return-Path|Message-ID|DKIM-Signature|Authentication-Results|X-Originating-IP|MIME-Version|Reply-To|X-Mailer';
+    $notice = (string) \preg_split('/^(?:[ \t|]*+(?:' . $header . ')[ \t]*+:|To:)/im', $notice, 2)[0];
+    // header lines that the notice quotes
+    $notice = (string) \preg_replace('/^[ \t>|]*+(?:(?:Original |Envelope )?(?:From|Sender)|MAIL FROM|To|Cc|Subject|Date)[ \t]*+:.*$/im', '', $notice);
+
+    // addresses at the start of a line (a reply code before it belongs to it), after "RCPT TO:" or in a JSON field
+    $start = '^(?:<<<|<--)?[ \t>*|-]*+(?:[45]\d\d[ -])?(?:[45]\.\d+\.\d+ )?[<"\']?|RCPT TO:[ \t]*+<?|"emailAddress\\\\?":\\\\?"';
+    $end = '[>"\']?(?:[ \t]*+(?:$|:|\.\.\.|<mailto:|\()| on )|\\\\?"';
+    \preg_match_all('/(' . $start . ')(' . $address . ')(?=' . $end . ')/im', $notice, $match, \PREG_OFFSET_CAPTURE);
+    $named = [];
+    foreach ($match[2] as $key => [$name]) {
+        $named[] = [$name, $match[1][$key][1]];
+    }
+    $names = \array_map('strtolower', \array_column($named, 0));
+
+    // the sender only counts if there is no other address, and a contact only if it is named
+    \preg_match_all('/(?<![^\s<>()\[\]"\':,;=*])' . $address . '/i', $notice, $match, \PREG_OFFSET_CAPTURE);
+    $possible = \array_unique(\array_map('strtolower', \array_column($match[0], 0)));
+    // no real address is so long, and it could be too long for a regular expression
+    $possible = \array_filter($possible, static function (string $address): bool {
+        return \strlen($address) <= 320;
+    });
+    $possible = \array_diff($possible, \array_diff((array) \preg_grep('/^(?:postmaster|mailer-daemon|abuse)@/', $possible), $names));
+    $others = \array_diff($possible, [\strtolower($sender)]);
+    if ($others !== [] || !\in_array(\strtolower($sender), $names, true)) {
+        $possible = $others;
+    }
+
+    // the address that a rule already found, else the first named one, else the only one
+    $wanted = \in_array(\strtolower($email), $possible, true) ? \strtolower($email) : '';
+    if ($wanted === '') {
+        $wanted = (string) \current(\array_intersect($names, $possible));
+    }
+    if ($wanted === '' && \count($possible) === 1) {
+        $wanted = (string) \current($possible);
+    }
+
+    // the recipient does not have to stand at the start of a line
+    if ($wanted !== '' && !\in_array($wanted, $names, true)) {
+        $named[] = $match[0][(int) \array_search($wanted, \array_map('strtolower', \array_column($match[0], 0)), true)];
+        \usort($named, static function (array $a, array $b): int {
+            return $a[1] <=> $b[1];
+        });
+    }
+
+    // all texts from this address to the next recipient
+    $is_possible = \array_flip($possible);
+    $recipient = '';
+    $texts = [];
+    $from = null;
+    foreach ($named as [$name, $position]) {
+        $is_wanted = \strtolower($name) === $wanted;
+        if ($is_wanted && $from === null) {
+            $recipient = $recipient === '' ? $name : $recipient;
+            $from = $position;
+        } elseif (!$is_wanted && $from !== null && isset($is_possible[\strtolower($name)])) {
+            $texts[] = \substr($notice, $from, $position - $from);
+            $from = null;
+        }
+    }
+    if ($from !== null) {
+        $texts[] = \substr($notice, $from);
+    }
+    // without the address at the start
+    $texts = (array) \preg_replace('/^[\s>*|-]*+(?:RCPT TO:\s*+)?[<"\']?' . \preg_quote($recipient, '/') . '[\s>"\':]*+/i', '', $texts);
+
+    $answers = $recipient === '' ? [] : [\implode("\n", $texts)];
+    if (\count($possible) === 1) {
+        // the reason can also stand before the address
+        $answers[] = $notice;
+    }
+
+    return [
+        'recipient' => $recipient,
+        'answers'   => \array_map(static function (string $answer): string {
+            // no answer is longer, and the regular expressions do not work with every length
+            $answer = \substr(\ltrim($answer), 0, 4000);
+            // the answer in a transcript, in a field or in quotation marks
+            $answer = (string) \preg_replace('/(?:<(?:<<|--)[ \t]*|\bsmtp;[ \t]*|(?<!\w)[\'"])(?=[45]\d\d[\s-](?!\d{3}))/i', ':: ', $answer);
+            // the IP address of the mail server, it is no part of its answer (qmail)
+            $answer = (string) \preg_replace('/^Giving up on [\d.]++$/im', '', $answer);
+            // the first reply code can stand at the start of a line
+            $answer = (string) \preg_replace('/\A(?!#?[45](?:\d\d[\s-]|\.\d))(.*?)\n\s*+(?=#?[45](?:\d\d[\s-]|\.\d+\.\d))/s', "$1:\n", $answer);
+            // other numbers are no temporary reply code, e.g. "415-555-1234", "400 Main Street" or "432 KB",
+            // but every number is one at the start of the answer, behind "said: " and in a transcript ("<<<", see above)
+            $answer = (string) \preg_replace('/(?<![\w.-])(?:4\d\d(?=-\d{3})|(?<!^|\bsaid:\s|::\s)(?!4(?:2[12]|3[12]|4[1-9]|5[0-5]|71)(?!\s*[KM]?B\b))4\d\d(?!\w|\.\d))/', '#$0', $answer);
+
+            // as the lines of one field
+            return (string) \preg_replace('/[^\S\n]*+\n\s*+/', "\n ", $answer);
+        }, $answers),
+        'is_named'  => \in_array($wanted, $names, true),
+        'is_shared' => \count(\array_intersect($possible, $names)) > 1,
+        'possible'  => $possible,
+        'notice'    => $notice,
+    ];
 }
 
 /**
@@ -668,7 +876,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
     $is_temporary = $has_temporary_status || $has_temporary_code;
 
     // dead address: unknown user or domain, wrong or moved address, disabled mailbox and "banned recipient" (Microsoft)
-    $dead_code = '#?5\.(?:1\.(?:1|2|3|6|10)|2\.1|7\.505)(?!\.?\d)';
+    $dead_code = '#?5\.(?:1\.(?:1|2|3|6|10)|2\.1|7\.(?:13|505))(?!\.?\d)';
     $code = '(?:[45]\d\d[\s-]+)?' . $dead_code;
     $code_pair = '(?<![\d.])5\d\d[\s-]+' . $dead_code;
     $has_dead_status = \preg_match('/^' . $dead_code . '/', (string) $status_code) === 1;
@@ -732,7 +940,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
                 $is = '(?: \x01)?(?: (?:is|are|was|has been|have been))?';
                 $not_exist = '(?:(?:does |do |did )?not|doesn t|don t|didn t|no longer) exists?';
                 $clear_texts = [
-                    $recipient . $is . ' (?:unknown|invalid|inactive|disabled|discontinued|deactivated|suspended|expired|closed|locked|blocked(?! using| by)|not found|not ok|' . $not_exist . ')',
+                    $recipient . $is . ' (?:unknown|invalid|inactive|disabled|discontinued|deactivated|suspended|expired|closed|locked|frozen|blocked(?! using| by)|not found|not ok|' . $not_exist . ')',
                     $address . $is . ' (?:unknown|invalid|not found(?! in dns)|' . $not_exist . ')',
                     $word . '(?:unknown|invalid|illegal|bad|non-?existent|no such|no valid|not a valid)(?: or illegal)? (?:' . $recipient . '|address(?:es)?(?! error))',
                     $word . '(?:inactive|disabled|deactivated|suspended|expired|closed|locked|blocked) ' . $recipient,
@@ -741,7 +949,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
                     $address . ' rejected\.? *$',
                     $word . 'recipient(?: \x01)? rejected',
                     $word . 'recipient address rejected access denied',
-                    $word . 'not listed in public name & address book',
+                    $word . 'not listed in (?:public name & address book|domino directory)',
                     $word . 'not an active address',
                     $word . 'bad destination mailbox address',
                     $word . 'mailbox(?: \x01)? (?:unavailable|not available)',
@@ -1873,6 +2081,63 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
 
             default:
                 break;
+        }
+    }
+
+    // no rule for this text: only the code or a known text of the mail server counts, never something that sounds like a dead recipient
+    if ($result['rule_no'] === '0000' && $result['email'] !== '' && $action === 'failed') {
+        $answer = $has_diagnostic_code ? (string) \preg_replace('/^\s*[\w-]+\s*;/', '', $diag_code) : '';
+
+        // the codes of the answer count, the "Status" only if there is no answer
+        \preg_match_all('/(?<![\d.])(5\.\d{1,3}\.\d{1,3})(?!\.?\d)/', $has_diagnostic_code ? $answer : (string) $status_code, $match);
+        $codes = \array_unique($match[1]);
+        // 5.2.1 can also be a mailbox that gets too many mails
+        $dead_codes = (array) \preg_grep('/^' . $dead_code . '/', \array_diff($codes, ['5.2.1']));
+        // an IP address behind the code: the answer is about the server of the sender
+        $ip = '(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\.?\d)|(?:(?<![\w:])|(?<=ipv6:))(?:[\da-f]{1,4}(?::[\da-f]{1,4})*+::|(?:[\da-f]{1,4}:){7}[\da-f])';
+        $has_ip = \preg_match('/(?<![\d.])5\.\d{1,3}\.\d{1,3}(?!\.?\d).*?(?:' . $ip . ')/is', $answer);
+        $has_only_dead_codes = $codes !== [] && \count($dead_codes) === \count($codes);
+        $is_dead_code = $has_only_dead_codes && !$has_ip && ($has_dead_code || !$has_diagnostic_code);
+
+        // The text has to stand at the start of the answer, only a code and the returned address can stand before it: "MAIL FROM: no such domain"
+        // is about the sender. The rule 0130 already knows "Host unknown".
+        $own_address = \strlen($result['email']) > 320 ? '(?!)' : \preg_quote($result['email'], '/');
+        // A problem with our own domain would hit every recipient, so each word about the sender or its server is enough to keep them:
+        // "Invalid sender", "in reply to MAIL FROM command", "HELO", Exim: "Verification failed for <news@example.com>"
+        $is_sender_answer = \preg_grep('/^5\.7\./', $codes) !== [] || \preg_match('/\bsenders?\b|\bmail\s+from\b|\b(?:helo|ehlo)\b|verification\s+failed/i', $answer) === 1;
+        // these lines are no new answer: a line after an address, a line after a code and a colon, and a line that goes on in lower case
+        $lines = (string) \preg_replace(['/[^\S\n]*+\n\s*+/', '/(@[^\s@)]++)\n(?![45]\d\d[ -])/', '/^(?:.*: )?[45]\d\d[ -].*+(?<=:)\K\n(?![45]\d\d[ -])/m', '/(?<![.):!])\n(?=[a-z])/', '/[^\S\n]++/'], ["\n", '$1 ', ' ', ' ', ' '], \trim($answer));
+        if (\preg_match('/(?<![\w-])[45]\d\d-(?!\d{3})/', $lines)) {
+            // one reply over several lines: "550-..."
+            $lines = \str_replace("\n", ' ', $lines);
+        }
+        $dead_domain = '/(?:^|\n|\bsaid: )(?:[45]\d\d[ -])?(?:#?5\.\d+\.\d+ )?(?:<?' . $own_address . '>?(?:\.\.\.|:)? ?(?:[45]\d\d )?)?(?:'
+            . 'no such domain|domain does not exist(?!:)|illegal host\/domain name found|host does not accept mail'
+            . '|(?:(?<=5\.4\.4 )|(?<=5\.1\.2 ))invalid domain(?! name)|(?:\.\.\. ?|(?<=\.\.\. ))unknown host'
+            . '|sorry, i couldn\'t find (?:any host named|a mail exchanger)|dns lookup failure: host \S+ not found'
+            . '|no mx (?:record )?found for domain|an mx or srv record indicated no smtp service)/i';
+
+        if ($is_temporary) {
+            $result['rule_cat'] = 'defer';
+            $result['rule_no'] = '0263';
+        } elseif ($has_sender_status || $has_sender_code) {
+            $result['rule_cat'] = 'antispam';
+            $result['rule_no'] = '0264';
+        } elseif ($is_dead_code) {
+            $result['rule_cat'] = 'unknown';
+            $result['rule_no'] = '0265';
+        } elseif (!$is_sender_answer && \preg_match($dead_domain, $lines)) {
+            $result['rule_cat'] = 'dns_unknown';
+            $result['rule_no'] = '0266';
+        } elseif (\preg_grep('/^5\.2\.2$/', $codes)) {
+            $result['rule_cat'] = 'full';
+            $result['rule_no'] = '0267';
+        } elseif (\preg_grep('/^5\.(?:2\.3|3\.4)$/', $codes)) {
+            $result['rule_cat'] = 'oversize';
+            $result['rule_no'] = '0268';
+        } elseif (\preg_grep('/^5\.7\./', $codes)) {
+            $result['rule_cat'] = 'antispam';
+            $result['rule_no'] = '0269';
         }
     }
 

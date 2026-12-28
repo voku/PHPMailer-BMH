@@ -643,6 +643,10 @@ class BounceMailHandler
 
             // process bounces by rules
             $result = bmhDSNRules($dsnMsg, $dsnReport, $this->debugDsnRule);
+            // the report is not in the second part
+            if ($result['rule_no'] === '0000' && $result['email'] === '' && \in_array($result['action'], ['', 'failed'], true)) {
+                $result = bmhBodyRules($dsnMsg, null, $this->debugBodyRule, $header);
+            }
             $result = \is_callable($this->customDSNRulesCallback) ? \call_user_func($this->customDSNRulesCallback, $result, $dsnMsg, $dsnReport, $this->debugDsnRule) : $result;
         } elseif ($type == 'BODY') {
             /** @noinspection PhpUsageOfSilenceOperatorInspection */
@@ -655,7 +659,7 @@ class BounceMailHandler
             switch ($structure->type) {
                 case 0: // Content-type = text
                     $body = \imap_fetchbody($this->mailboxLink, $pos, '1');
-                    $result = bmhBodyRules($body, $structure, $this->debugBodyRule);
+                    $result = bmhBodyRules($body, $structure, $this->debugBodyRule, $header);
                     $result = \is_callable($this->customBodyRulesCallback) ? \call_user_func($this->customBodyRulesCallback, $result, $body, $structure, $this->debugBodyRule) : $result;
 
                     break;
@@ -670,7 +674,7 @@ class BounceMailHandler
                         $body = \base64_decode($body, true);
                     }
 
-                    $result = bmhBodyRules($body, $structure, $this->debugBodyRule);
+                    $result = bmhBodyRules($body, $structure, $this->debugBodyRule, $header);
                     $result = \is_callable($this->customBodyRulesCallback) ? \call_user_func($this->customBodyRulesCallback, $result, $body, $structure, $this->debugBodyRule) : $result;
 
                     break;
@@ -685,7 +689,7 @@ class BounceMailHandler
                     }
 
                     $body = \substr($body, 0, 1000);
-                    $result = bmhBodyRules($body, $structure, $this->debugBodyRule);
+                    $result = bmhBodyRules($body, $structure, $this->debugBodyRule, $header);
                     $result = \is_callable($this->customBodyRulesCallback) ? \call_user_func($this->customBodyRulesCallback, $result, $body, $structure, $this->debugBodyRule) : $result;
 
                     break;
