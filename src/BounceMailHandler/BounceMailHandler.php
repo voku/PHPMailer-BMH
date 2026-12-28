@@ -15,9 +15,12 @@ namespace BounceMailHandler;
 use function bmhBodyRules;
 use function bmhDSNRules;
 use const CL_EXPUNGE;
+use const CP_UID;
+use const FT_UID;
+use const LATT_NOSELECT;
 use const OP_HALFOPEN;
 use const OP_READONLY;
-use const SORTDATE;
+use const SE_UID;
 
 /**
  * BounceMailHandler class
@@ -303,6 +306,27 @@ class BounceMailHandler
     private $version = '6.0-dev';
 
     /**
+     * soft bounces should have been moved, but the server does not support it: keep them
+     *
+     * @var bool
+     */
+    private $keepSoft = false;
+
+    /**
+     * the opened mailbox cannot be changed through "$mailboxLink"
+     *
+     * @var bool
+     */
+    private $mailboxReadOnly = false;
+
+    /**
+     * the name that was used to open the mailbox
+     *
+     * @var string
+     */
+    private $mailboxName = '';
+
+    /**
      * @return string
      */
     public function getVersion(): string
@@ -314,11 +338,28 @@ class BounceMailHandler
      * Function to delete messages in a mailbox, based on date
      *
      * NOTE: this is global ... will affect all mailboxes except any that have 'sent' in the mailbox name
+     * and any that have '&' (used to encode non-ASCII characters) or '}' in the mailbox name, these are skipped
+     *
+     * @return bool false if nothing was done (test mode, invalid date, no connection) or if something failed
      */
     public function globalDelete(): bool
     {
-        $dateArr = \explode('-', $this->deleteMsgDate); // date format is yyyy-mm-dd
-        $delDate = \mktime(0, 0, 0, (int) ($dateArr[1]), (int) ($dateArr[2]), (int) ($dateArr[0]));
+        if ($this->testMode) {
+            $this->output('Running in test mode, skipping global delete');
+
+            return false;
+        }
+
+        $date = \trim($this->deleteMsgDate);
+        $dateTime = \preg_match('/\A\d{4}-\d{2}-\d{2}\z/', $date) === 1 ? \DateTime::createFromFormat('!Y-m-d', $date) : false;
+
+        // PHP turns e.g. "2023-02-30" into "2023-03-02", so compare it with the input
+        if ($dateTime === false || $dateTime->format('Y-m-d') !== $date) {
+            return $this->fail('Invalid date for global delete, nothing was deleted: ' . $this->deleteMsgDate);
+        }
+
+        $delDate = $dateTime->getTimestamp();
+        $success = true;
 
         $port = $this->port . '/' . $this->service . '/' . $this->serviceOption;
         $mboxt = \imap_open('{' . $this->mailhost . ':' . $port . '}', $this->mailboxUserName, $this->mailboxPassword, OP_HALFOPEN);
@@ -332,29 +373,26 @@ class BounceMailHandler
         if (\is_array($list)) {
             foreach ($list as $key => $val) {
                 // get the mailbox name only
-                $nameArr = \explode('}', \imap_utf7_decode($val->name));
-                $nameRaw = $nameArr[\count($nameArr) - 1];
+                $nameRaw = (string) \substr($val->name, (int) \strpos($val->name, '}') + 1);
 
-                if (\stripos($nameRaw, 'sent') === false) {
-                    $mboxd = \imap_open('{' . $this->mailhost . ':' . $port . '}' . $nameRaw, $this->mailboxUserName, $this->mailboxPassword, CL_EXPUNGE);
-                    $messages = \imap_sort($mboxd, SORTDATE, 0);
-
-                    foreach ($messages as $message) {
-                        $header = \imap_headerinfo($mboxd, $message);
-
-                        // purge if prior to global delete date
-                        if ($header->udate < $delDate) {
-                            \imap_delete($mboxd, $message);
-                        }
-                    }
-
-                    \imap_expunge($mboxd);
-                    /** @noinspection UnusedFunctionResultInspection */
-                    \imap_errors();
-                    /** @noinspection UnusedFunctionResultInspection */
-                    \imap_alerts();
-                    \imap_close($mboxd);
+                if (\stripos($nameRaw, 'sent') !== false || ($val->attributes & LATT_NOSELECT) !== 0) {
+                    continue;
                 }
+
+                if (\strpbrk($nameRaw, '&}') !== false) {
+                    $this->output('Skipped by global delete, unsupported mailbox name: ' . $nameRaw);
+
+                    continue;
+                }
+
+                if (!$this->deleteOldMessages('{' . $this->mailhost . ':' . $port . '}' . $nameRaw, $delDate)) {
+                    $success = $this->fail('Global delete failed for mailbox: ' . $nameRaw);
+                }
+
+                /** @noinspection UnusedFunctionResultInspection */
+                \imap_errors();
+                /** @noinspection UnusedFunctionResultInspection */
+                \imap_alerts();
             }
 
             /** @noinspection UnusedFunctionResultInspection */
@@ -363,7 +401,7 @@ class BounceMailHandler
             \imap_alerts();
             \imap_close($mboxt);
 
-            return true;
+            return $success;
         }
 
         /** @noinspection UnusedFunctionResultInspection */
@@ -400,7 +438,7 @@ class BounceMailHandler
     }
 
     /**
-     * Function to check if a mailbox exists - if not found, it will create it.
+     * Function to check if a mailbox exists - if not found, it will create it (not in test mode).
      *
      * @param string $mailbox the mailbox name, must be in 'INBOX.checkmailbox' format
      * @param bool   $create  whether or not to create the checkmailbox if not found, defaults to true
@@ -438,8 +476,10 @@ class BounceMailHandler
             }
 
             if ($mailboxFound === false && $create) {
-                /** @noinspection PhpUsageOfSilenceOperatorInspection */
-                @\imap_createmailbox($mbox, \imap_utf7_encode('{' . $this->mailhost . ':' . $port . '}' . $mailbox));
+                if (!$this->testMode) {
+                    /** @noinspection PhpUsageOfSilenceOperatorInspection */
+                    @\imap_createmailbox($mbox, \imap_utf7_encode('{' . $this->mailhost . ':' . $port . '}' . $mailbox));
+                }
                 /** @noinspection UnusedFunctionResultInspection */
                 \imap_errors();
                 /** @noinspection UnusedFunctionResultInspection */
@@ -491,6 +531,8 @@ class BounceMailHandler
             return false;
         }
 
+        $this->mailboxName = $filePath;
+        $this->mailboxReadOnly = $this->testMode;
         $this->output('Opened ' . $filePath);
 
         return true;
@@ -511,6 +553,9 @@ class BounceMailHandler
 
         // disable move operations if server is Gmail ... Gmail does not support mailbox creation
         if (\stripos($this->mailhost, 'gmail') !== false) {
+            // keep the messages that should have been moved, instead of deleting them
+            $this->keepSoft = $this->keepSoft || $this->moveSoft;
+            $this->disableDelete = $this->disableDelete || $this->moveHard;
             $this->moveSoft = false;
             $this->moveHard = false;
         }
@@ -525,6 +570,11 @@ class BounceMailHandler
             $this->mailboxLink = \imap_open('{' . $this->mailhost . ':' . $port . '}' . $this->boxname, $this->mailboxUserName, $this->mailboxPassword, OP_READONLY);
         }
 
+        if ($this->mailboxLink && !$this->isMailboxSelected($this->mailboxLink)) {
+            \imap_close($this->mailboxLink);
+            $this->mailboxLink = false;
+        }
+
         if (!$this->mailboxLink) {
             $this->errorMessage = 'Cannot create ' . $this->service . ' connection to ' . $this->mailhost . $this->bmhNewLine . 'Error MSG: ' . \imap_last_error();
             $this->output();
@@ -532,6 +582,8 @@ class BounceMailHandler
             return false;
         }
 
+        $this->mailboxName = '{' . $this->mailhost . ':' . $port . '}' . $this->boxname;
+        $this->mailboxReadOnly = $this->testMode;
         $this->output('Connected to: ' . $this->mailhost . ' (' . $this->mailboxUserName . ')');
 
         return true;
@@ -565,6 +617,10 @@ class BounceMailHandler
      */
     public function processBounce(int $pos, string $type, int $totalFetched)
     {
+        if ($this->testMode && !$this->ensureReadOnly()) {
+            return false;
+        }
+
         $header = \imap_headerinfo($this->mailboxLink, $pos);
         $subject = isset($header->subject) ? \strip_tags($header->subject) : '[NO SUBJECT]';
         $body = '';
@@ -658,7 +714,7 @@ class BounceMailHandler
             $remove = 'moved (hard)';
         } elseif ($this->moveSoft && $result['bounce_type'] == 'soft') {
             $remove = 'moved (soft)';
-        } elseif ($this->disableDelete) {
+        } elseif ($this->disableDelete || ($this->keepSoft && $result['bounce_type'] == 'soft')) {
             $remove = 0;
         } else {
             $remove = $result['remove'];
@@ -743,7 +799,7 @@ class BounceMailHandler
      * @param bool|int $max $max maximum limit messages processed in one batch,
      *                      if not given uses the property $maxMessages
      *
-     * @return bool
+     * @return bool false if the messages could not be processed or if a message could not be moved or deleted
      */
     public function processMailbox($max = false): bool
     {
@@ -755,6 +811,14 @@ class BounceMailHandler
             $this->errorMessage = 'Action function not found!';
             $this->output();
 
+            return false;
+        }
+
+        if (!$this->mailboxLink) {
+            return $this->fail($this->errorMessage ?: 'No mailbox is opened');
+        }
+
+        if ($this->testMode && !$this->ensureReadOnly()) {
             return false;
         }
 
@@ -771,8 +835,11 @@ class BounceMailHandler
         $fetchedCount = $totalCount;
         $processedCount = 0;
         $unprocessedCount = 0;
-        $deletedCount = 0;
-        $movedCount = 0;
+        $deleted = []; // UIDs
+        $moved = []; // UIDs
+        $marked = []; // UIDs of all messages that have to be purged
+        $notMoved = []; // UIDs
+        $success = true;
         $this->output('Total: ' . $totalCount . ' messages ');
 
         // process maximum number of messages
@@ -795,7 +862,23 @@ class BounceMailHandler
             }
         }
 
+        // the message numbers can change during the run, the UIDs do not
+        $uids = [];
         for ($x = 1; $x <= $fetchedCount; ++$x) {
+            /** @noinspection PhpUsageOfSilenceOperatorInspection */
+            $uids[] = (int) @\imap_uid($this->mailboxLink, $x);
+        }
+
+        foreach ($uids as $uid) {
+            $x = $uid > 0 ? (int) \imap_msgno($this->mailboxLink, $uid) : 0;
+
+            if ($x <= 0) {
+                // removed by someone else, a lost connection is checked at the end
+                --$fetchedCount;
+
+                continue;
+            }
+
             // fetch the messages one at a time
             if ($this->useFetchstructure) {
                 /** @noinspection PhpUsageOfSilenceOperatorInspection */
@@ -863,71 +946,49 @@ class BounceMailHandler
                 }
             }
 
-            $deleteFlag[$x] = false;
-            $moveFlag[$x] = false;
+            $moveTo = null;
+            $delete = false;
 
             if ($processedResult !== false) {
                 ++$processedCount;
 
-                if (!$this->disableDelete) {
-                    // delete the bounce if not in disableDelete mode
-                    if (!$this->testMode) {
-                        /** @noinspection PhpUsageOfSilenceOperatorInspection */
-                        @\imap_delete($this->mailboxLink, (string)$x);
-                    }
-
-                    $deleteFlag[$x] = true;
-                    ++$deletedCount;
-                } elseif ($this->moveHard && $processedResult['bounce_type'] === 'hard') {
-                    // check if the move directory exists, if not create it
-                    if (!$this->testMode) {
-                        $this->mailboxExist($this->hardMailbox);
-                    }
-
-                    // move the message
-                    if (!$this->testMode) {
-                        /** @noinspection PhpUsageOfSilenceOperatorInspection */
-                        @\imap_mail_move($this->mailboxLink, (string) $x, $this->hardMailbox);
-                    }
-
-                    $moveFlag[$x] = true;
-                    ++$movedCount;
+                if ($this->moveHard && $processedResult['bounce_type'] === 'hard') {
+                    $moveTo = $this->hardMailbox;
                 } elseif ($this->moveSoft && $processedResult['bounce_type'] === 'soft') {
-                    // check if the move directory exists, if not create it
-                    if (!$this->testMode) {
-                        $this->mailboxExist($this->softMailbox);
-                    }
-
-                    // move the message
-                    if (!$this->testMode) {
-                        /** @noinspection PhpUsageOfSilenceOperatorInspection */
-                        @\imap_mail_move($this->mailboxLink, (string) $x, $this->softMailbox);
-                    }
-
-                    $moveFlag[$x] = true;
-                    ++$movedCount;
+                    $moveTo = $this->softMailbox;
+                } elseif (!$this->keepSoft || $processedResult['bounce_type'] !== 'soft') {
+                    $delete = !$this->disableDelete;
                 }
             } else {
                 // not processed
                 ++$unprocessedCount;
-                if (!$this->disableDelete && $this->purgeUnprocessed) {
-                    // delete this bounce if not in disableDelete mode, and the flag BOUNCE_PURGE_UNPROCESSED is set
-                    if (!$this->testMode) {
-                        /** @noinspection PhpUsageOfSilenceOperatorInspection */
-                        @\imap_delete($this->mailboxLink, (string)$x);
-                    }
-
-                    $deleteFlag[$x] = true;
-                    ++$deletedCount;
-                }
 
                 if ($this->moveUnprocessed) {
-                    // check if the move directory exists, if not create it
-                    $this->mailboxExist($this->unprocessedBox);
-                    // move the message
+                    $moveTo = $this->unprocessedBox;
+                } else {
+                    $delete = !$this->disableDelete && $this->purgeUnprocessed;
+                }
+            }
+
+            if ($moveTo !== null) {
+                if (!$this->testMode && !$this->moveMessage($uid, $moveTo)) {
+                    // never delete the message if this fails, also if it was already marked as deleted before
                     /** @noinspection PhpUsageOfSilenceOperatorInspection */
-                    @\imap_mail_move($this->mailboxLink, (string)$x, $this->unprocessedBox);
-                    $moveFlag[$x] = true;
+                    @\imap_undelete($this->mailboxLink, (string) $uid, FT_UID);
+                    $notMoved[] = $uid;
+                    $success = $this->fail('Msg #' . $x . ' could not be moved to ' . $moveTo);
+                } else {
+                    $marked[] = $uid;
+                    if ($processedResult !== false) {
+                        $moved[] = $uid;
+                    }
+                }
+            } elseif ($delete) {
+                if (!$this->testMode && !$this->markAsDeleted($this->mailboxLink, $uid)) {
+                    $success = $this->fail('Msg #' . $x . ' could not be deleted');
+                } else {
+                    $marked[] = $uid;
+                    $deleted[] = $uid;
                 }
             }
 
@@ -937,16 +998,267 @@ class BounceMailHandler
         $this->output($this->bmhNewLine . 'Closing mailbox, and purging messages');
 
         /** @noinspection PhpUsageOfSilenceOperatorInspection */
-        @\imap_expunge($this->mailboxLink);
+        if (!@\imap_ping($this->mailboxLink)) {
+            $success = $this->fail('The connection to the mailbox was lost');
+        }
+
+        $notPurged = [];
+        if (!$this->testMode) {
+            $notPurged = $this->purge($this->mailboxLink, $marked, $notMoved);
+            if ($notPurged !== []) {
+                $success = $this->fail(\count($notPurged) . ' messages could not be purged');
+                $deleted = \array_diff($deleted, $notPurged);
+                $moved = \array_diff($moved, $notPurged);
+            }
+        }
+
+        // CL_EXPUNGE from the opening would also purge the mailbox on close, only reopening it removes that flag
+        // (not for POP3: it cannot be opened read-only, and it has no messages that were marked by someone else)
+        $check = \imap_check($this->mailboxLink);
+        $reopen = !$this->testMode && ($marked === [] || $notPurged !== []) && $check !== false && $check->Driver !== 'pop3';
+
+        // if the reopening fails, PHP already closed the connection
         /** @noinspection PhpUsageOfSilenceOperatorInspection */
-        @\imap_close($this->mailboxLink);
+        if (!$reopen || @\imap_reopen($this->mailboxLink, $this->mailboxName, OP_READONLY)) {
+            /** @noinspection PhpUsageOfSilenceOperatorInspection */
+            @\imap_close($this->mailboxLink);
+        }
 
         $this->output('Read: ' . $fetchedCount . ' messages');
         $this->output($processedCount . ' action taken');
         $this->output($unprocessedCount . ' no action taken');
-        $this->output($deletedCount . ' messages deleted');
-        $this->output($movedCount . ' messages moved');
+        $this->output(\count($deleted) . ' messages deleted');
+        $this->output(\count($moved) . ' messages moved');
 
-        return true;
+        return $success;
+    }
+
+    /**
+     * Function to delete the messages of one mailbox that are older than the given time.
+     *
+     * @param string $mailbox the full mailbox name, including the server
+     * @param int    $delDate unix timestamp
+     *
+     * @return bool false if something could not be deleted
+     */
+    private function deleteOldMessages(string $mailbox, int $delDate): bool
+    {
+        /** @noinspection PhpUsageOfSilenceOperatorInspection */
+        $mboxd = @\imap_open($mailbox, $this->mailboxUserName, $this->mailboxPassword);
+
+        if ($mboxd === false) {
+            return false;
+        }
+
+        // "imap_search()" returns false for no result and for an error, so clear the old errors first
+        /** @noinspection UnusedFunctionResultInspection */
+        \imap_errors();
+        $markedBefore = \imap_search($mboxd, 'DELETED', SE_UID) ?: [];
+
+        if (\imap_last_error() !== false || !$this->isMailboxSelected($mboxd)) {
+            \imap_close($mboxd);
+
+            return false;
+        }
+
+        $success = true;
+        $old = [];
+        $marked = [];
+
+        for ($message = 1, $count = \imap_num_msg($mboxd); $message <= $count; ++$message) {
+            /** @noinspection PhpUsageOfSilenceOperatorInspection */
+            $uid = (int) @\imap_uid($mboxd, $message);
+            /** @noinspection PhpUsageOfSilenceOperatorInspection */
+            $header = @\imap_headerinfo($mboxd, $message);
+
+            if ($header === false) {
+                $success = false;
+
+                continue;
+            }
+
+            // purge if prior to global delete date, "0" means that there is no readable date
+            if ($header->udate > 0 && $header->udate < $delDate) {
+                $old[] = $uid;
+            }
+        }
+
+        // not in the loop above, because this can change the message numbers
+        foreach ($old as $uid) {
+            if ($this->markAsDeleted($mboxd, $uid)) {
+                $marked[] = $uid;
+            } else {
+                $success = false;
+            }
+        }
+
+        if ($marked !== []) {
+            // the purge removes all marked messages, so unmark the newer ones for that moment
+            $keep = \array_diff($markedBefore, $marked);
+            foreach ($keep as $uid) {
+                \imap_undelete($mboxd, (string) $uid, FT_UID);
+            }
+
+            if ($this->purge($mboxd, $marked, $keep) !== []) {
+                $success = false;
+            }
+
+            foreach ($keep as $uid) {
+                \imap_delete($mboxd, (string) $uid, FT_UID);
+            }
+        }
+
+        \imap_close($mboxd);
+
+        return $success;
+    }
+
+    /**
+     * Function to make sure that the test mode cannot change the opened mailbox,
+     * also if the test mode was switched on after the mailbox was opened.
+     *
+     * @return bool
+     */
+    private function ensureReadOnly(): bool
+    {
+        if (!$this->mailboxReadOnly) {
+            // this also removes CL_EXPUNGE, which would purge the mailbox on close,
+            // the return value is also true if it failed and the mailbox is still writable, so check the errors
+            /** @noinspection UnusedFunctionResultInspection */
+            \imap_errors();
+            /** @noinspection PhpUsageOfSilenceOperatorInspection */
+            $this->mailboxReadOnly = @\imap_reopen($this->mailboxLink, $this->mailboxName, OP_READONLY) && \imap_last_error() === false;
+        }
+
+        return $this->mailboxReadOnly || $this->fail('Cannot reopen the mailbox read-only for the test mode');
+    }
+
+    /**
+     * "imap_open()" also returns a connection if only the login worked, but not the mailbox.
+     *
+     * @param resource|\IMAP\Connection $link
+     *
+     * @return bool
+     */
+    private function isMailboxSelected($link): bool
+    {
+        $check = \imap_check($link);
+
+        return $check !== false && \strpos($check->Mailbox, '<no_mailbox>') === false;
+    }
+
+    /**
+     * @param string $errorMessage
+     *
+     * @return bool always false
+     */
+    private function fail(string $errorMessage): bool
+    {
+        $this->errorMessage = $errorMessage;
+        $this->output();
+
+        return false;
+    }
+
+    /**
+     * Function to mark a message as deleted, "purge()" removes it.
+     *
+     * @param resource|\IMAP\Connection $link
+     * @param int                       $uid
+     *
+     * @return bool
+     */
+    private function markAsDeleted($link, int $uid): bool
+    {
+        if ($uid <= 0) {
+            return false;
+        }
+
+        // the return value is always true, so check the message itself
+        /** @noinspection PhpUsageOfSilenceOperatorInspection */
+        @\imap_delete($link, (string) $uid, FT_UID);
+
+        return $this->isMarkedOrGone($link, $uid);
+    }
+
+    /**
+     * @param resource|\IMAP\Connection $link
+     * @param int                       $uid
+     *
+     * @return bool
+     */
+    private function isMarkedOrGone($link, int $uid): bool
+    {
+        /** @noinspection PhpUsageOfSilenceOperatorInspection */
+        $overview = @\imap_fetch_overview($link, (string) $uid, FT_UID);
+
+        // some servers remove a message as soon as it is marked
+        return $overview === [] || !empty($overview[0]->deleted);
+    }
+
+    /**
+     * Function to move a message, the mailbox is created if it does not exist.
+     *
+     * @param int    $uid
+     * @param string $mailbox
+     *
+     * @return bool false if the message was not moved
+     */
+    private function moveMessage(int $uid, string $mailbox): bool
+    {
+        // a read-only mailbox would keep the message, but still copy it
+        if ($uid <= 0 || $this->mailboxReadOnly) {
+            return false;
+        }
+
+        // check if the move directory exists, if not create it
+        $this->mailboxExist($mailbox);
+
+        // the return value is also true if the message no longer exists (so ask the server first)
+        // or if it was copied, but could not be marked as deleted
+        /** @noinspection PhpUsageOfSilenceOperatorInspection */
+        return @\imap_ping($this->mailboxLink)
+               &&
+               \imap_msgno($this->mailboxLink, $uid) > 0
+               &&
+               @\imap_mail_move($this->mailboxLink, (string) $uid, $mailbox, CP_UID)
+               &&
+               $this->isMarkedOrGone($this->mailboxLink, $uid);
+    }
+
+    /**
+     * Function to remove all messages that are marked as deleted, it does nothing if "$uids" is empty.
+     *
+     * @param resource|\IMAP\Connection $link
+     * @param int[]                     $uids the messages that have to be removed
+     * @param int[]                     $keep nothing is removed if one of these messages is still marked
+     *
+     * @return int[] the UIDs that are not removed
+     */
+    private function purge($link, array $uids, array $keep): array
+    {
+        if ($uids === []) {
+            return [];
+        }
+
+        if ($keep !== []) {
+            /** @noinspection UnusedFunctionResultInspection */
+            \imap_errors();
+            $keep = \array_intersect($keep, \imap_search($link, 'DELETED', SE_UID) ?: []);
+            if ($keep !== [] || \imap_last_error() !== false) {
+                return $uids;
+            }
+        }
+
+        /** @noinspection PhpUsageOfSilenceOperatorInspection */
+        @\imap_expunge($link);
+
+        // the return value is always true, so check the messages, and first if the connection still works
+        /** @noinspection PhpUsageOfSilenceOperatorInspection */
+        if (!@\imap_ping($link)) {
+            return $uids;
+        }
+
+        return \array_intersect($uids, \imap_search($link, 'DELETED', SE_UID) ?: []);
     }
 }
