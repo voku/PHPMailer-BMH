@@ -850,7 +850,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
     }
 
     // Could be multi-line , if the new line is beginning with SPACE or HTAB
-    if (\preg_match("/Diagnostic-Code:((?:[^\n]|\n[\t ])+)(?:\n[^\t ]|$)/i", $dsn_report, $match)) {
+    if (\preg_match("/Diagnostic-Code:((?:[^\n]++|\n[\t ])++)(?:\n[^\t ]|$)/i", $dsn_report, $match)) {
         $diag_code = $match[1];
     }
 
