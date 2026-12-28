@@ -27,7 +27,7 @@
 '---------------------------------------------------------------------------'
 
 /**
- * next rule number (BODY): 0258 <br />
+ * next rule number (BODY): 0262 <br />
  * default category:        unrecognized: <br />
  * default rule no.:        0000 <br />
  */
@@ -487,6 +487,21 @@ function bmhBodyRules($body, /** @noinspection PhpUnusedParameterInspection */ $
     elseif (\preg_match("/550 5\.1\.1.*Recipient address rejected/is", $body, $match)) {
         $result['rule_cat'] = 'unknown';
         $result['rule_no'] = '0046';
+    } /* rule: antispam, the sender was rejected, not the recipient (same texts as the DSN rules 0259 and 0260)
+   * sample:
+   *   <xxxxx@yourdomain.com>: host mail-host[111.111.111.111] said: 550-5.7.26 Your email has
+   *   been blocked because the sender is unauthenticated. (in reply to end of DATA command)
+   */
+    elseif (
+        \preg_match('/550.*in reply to (?:end of DATA|RCPT TO) command/is', $body)
+        &&
+        // only the first quoted answer (its end can be wrapped), the mail can contain more than one recipient
+        \preg_match('/550.*?in\s+reply\s+to/is', $body, $match)
+        &&
+        \preg_match('/sender\s+address\s+rejected|domain\s+of\s+sender\s+address|sender\s+is\s+unauthenticated|low\s+reputation\s+of\s+the\s+sending|client\s+host\s+rejected:\s+access\s+denied|SPF\s+fail\s+-\s+not\s+authorized|openspf\.(?:org|net)\/Why|is\s+not\s+allowed\s+to\s+send\s+mail\s+from|access\s+from\s+ip\s+address\s+\S+\s+blocked|DNSRBL:\s+Blocked|(?<![\d.])5\.(?:1\.8|7\.(?:50[1-36-9]|51[1-5]|[67]\d\d))(?!\.?\d).{0,80}access\s+denied|relay\s+access\s+denied|relaying\s+denied|unable\s+to\s+relay|relay\s+not\s+permitted/is', $match[0])
+    ) {
+        $result['rule_cat'] = 'antispam';
+        $result['rule_no'] = '0258';
     } /* rule: unknown
    * sample:
    *   550 .* (in reply to end of DATA command)
@@ -738,6 +753,37 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
                 elseif (\preg_match('/larger than.*limit/is', $diag_code)) {
                     $result['rule_cat'] = 'oversize';
                     $result['rule_no'] = '0146';
+                } /* rule: antispam, the sender was rejected, not the recipient
+                 * sample 1:
+                 *   Diagnostic-Code: smtp; 550-5.7.26 Your email has been blocked because the sender is unauthenticated.
+                 * sample 2:
+                 *   Diagnostic-Code: smtp; 550 5.7.509 Access denied, sending domain yourdomain.com does not pass DMARC verification and has a DMARC policy of reject.
+                 * sample 3:
+                 *   Diagnostic-Code: smtp; 450 4.1.8 <xxxxx@yourdomain.com>: Sender address rejected: Domain not found
+                 * sample 4:
+                 *   Diagnostic-Code: smtp; 521-111.111.111.111 blocked by sbc:blacklist.domain.com. 521 DNSRBL: Blocked for abuse.
+                 *
+                 * "5.7.504 Recipient address rejected: Access denied" and "5.7.505 Access denied, banned recipient" are about the recipient
+                 */
+                elseif (\preg_match('/sender\s+address\s+rejected|domain\s+of\s+sender\s+address|sender\s+is\s+unauthenticated|low\s+reputation\s+of\s+the\s+sending|client\s+host\s+rejected:\s+access\s+denied|SPF\s+fail\s+-\s+not\s+authorized|openspf\.(?:org|net)\/Why|is\s+not\s+allowed\s+to\s+send\s+mail\s+from|access\s+from\s+ip\s+address\s+\S+\s+blocked|DNSRBL:\s+Blocked|(?<![\d.])5\.(?:1\.8|7\.(?:50[1-36-9]|51[1-5]|[67]\d\d))(?!\.?\d).{0,80}access\s+denied/is', $diag_code)) {
+                    $result['rule_cat'] = 'antispam';
+                    $result['rule_no'] = '0259';
+                } /* rule: antispam, the sender is not allowed to relay
+                 * sample 1:
+                 *   Diagnostic-Code: SMTP; 554 <xxxxx@yourdomain.com>: Relay access denied
+                 * sample 2:
+                 *   Diagnostic-Code: SMTP; 550 Relaying denied.
+                 */
+                elseif (\preg_match('/relay\s+access\s+denied|relaying\s+denied|unable\s+to\s+relay|relay\s+not\s+permitted/i', $diag_code)) {
+                    $result['rule_cat'] = 'antispam';
+                    $result['rule_no'] = '0260';
+                } /* rule: defer, greylisting
+                 * sample:
+                 *   Diagnostic-Code: smtp; 450 4.2.0 <xxxxx@yourdomain.com>: Recipient address rejected: Greylisted
+                 */
+                elseif (\preg_match('/recipient\s+address\s+rejected:\s+greylist/i', $diag_code)) {
+                    $result['rule_cat'] = 'defer';
+                    $result['rule_no'] = '0261';
                 } /* rule: unknown
          * sample:
          *   Diagnostic-Code: X-Notes; User xxxxx (xxxxx@yourdomain.com) not listed in public Name & Address Book
