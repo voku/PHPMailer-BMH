@@ -88,13 +88,13 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             ],
             'bounce-email/tt_1234211931.txt' => [
                 1,
-                1,
                 0,
                 1,
                 0,
-                '0245',
-                'dns_loop',
-                'hard',
+                0,
+                '0000',
+                'unrecognized',
+                false,
                 'info.rietumuradio.lv@mail.studio7.lv',
             ],
             'bounce-email/tt_1234211932.txt' => [
@@ -1664,7 +1664,7 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
                     $result = $this->dsnRules($conflict);
 
                     static::assertNotSame('0262', $result['rule_no'], $conflict);
-                    static::assertSame(1, $result['remove'], $conflict);
+                    static::assertSame($this->isRemovedConflict($conflict) ? 1 : 0, $result['remove'], $conflict);
                 }
             }
 
@@ -1673,19 +1673,23 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
                 $dead = \sprintf($dead, 'jane@example.net');
 
                 foreach ([$dead . '. ' . $text, $text . '. ' . $dead] as $conflict) {
-                    static::assertSame(1, $this->dsnRules($conflict)['remove'], $conflict);
+                    static::assertSame($this->isRemovedConflict($conflict) ? 1 : 0, $this->dsnRules($conflict)['remove'], $conflict);
                 }
             }
 
-            // without a Diagnostic-Code nothing changes
+            // without a Diagnostic-Code the texts are not used, so only a broad rule can match
+            $remove = $ruleNo === '0000' ? 0 : 1;
             $report = "Final-Recipient: rfc822; jane@example.net\r\nAction: failed\r\nStatus: 5.0.0\r\n";
             $answer = "<jane@example.net>:\r\n" . $text . "\r\n";
 
-            foreach ([$answer, $answer . "\r\n<other@example.org>:\r\n" . $text . "\r\n", "<jane@example.net>:\r\n550 User unknown\r\n\r\n<other@example.org>:\r\n" . $text . "\r\n"] as $message) {
-                static::assertSame(1, \bmhDSNRules($message, $report)['remove'], $message);
+            foreach ([$answer, $answer . "\r\n<other@example.org>:\r\n" . $text . "\r\n"] as $message) {
+                static::assertSame($remove, \bmhDSNRules($message, $report)['remove'], $message);
             }
 
-            $this->assertRule($ruleNo, \bmhDSNRules($answer, $report)['rule_cat'], 1, \bmhDSNRules($answer, $report), $answer);
+            $message = "<jane@example.net>:\r\n550 User unknown\r\n\r\n<other@example.org>:\r\n" . $text . "\r\n";
+            static::assertSame(1, \bmhDSNRules($message, $report)['remove'], $message);
+
+            $this->assertRule($ruleNo, \bmhDSNRules($answer, $report)['rule_cat'], $remove, \bmhDSNRules($answer, $report), $answer);
         }
 
         // the fixtures contain one of the texts, wrapped
@@ -1737,7 +1741,7 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             // two codes for one recipient
             $result = \bmhDSNRules('', $mta . $jane . $sender . $dead);
 
-            static::assertSame([$ruleNo, 1], [$result['rule_no'], $result['remove']], $text);
+            static::assertSame([$ruleNo, $ruleNo === '0000' ? 0 : 1], [$result['rule_no'], $result['remove']], $text);
         }
     }
 
@@ -1754,14 +1758,34 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             '550 Sender verify failed' => ['0000', 'unrecognized', 0],
             "550-Verification failed for <news@example.com>\r\n 550-User unknown\r\n 550 Sender verify failed" => ['0125', 'unknown', 1],
             "550-Verification failed for <news@example.com>\r\n 550-No Such User Here\r\n 550-User unknown\r\n 550 Sender verify failed" => ['0125', 'unknown', 1],
-            '554 Transaction failed' => ['0221', 'command_reject', 1],
+            '554 Transaction failed' => ['0000', 'unrecognized', 0],
         ] as $text => $expected) {
             $this->assertRule($expected[0], $expected[1], $expected[2], $this->dsnRules($text), $text);
         }
     }
 
     /**
-     * @return array<string, string> the text and the rule that takes it for a dead recipient
+     * Two sender texts were only removed by a rule without evidence and no other rule knows these texts about the recipient.
+     */
+    private function isRemovedConflict(string $conflict): bool
+    {
+        $is_rcpthosts = \strpos($conflict, 'allowed rcpthosts') !== false;
+        $is_transaction = \strpos($conflict, 'Transaction failed') !== false;
+
+        if (!$is_rcpthosts && !$is_transaction) {
+            return true;
+        }
+
+        if (\preg_match('/jane@example\.net>?(?: |:)does not exist/', $conflict)) {
+            return false;
+        }
+
+        // "Mailbox deactivated. 554-Transaction failed 554-Reject" is still matched by the broad rule 0148
+        return !\preg_match($is_rcpthosts ? '/Mailbox deactivated|Blocked: account jane/' : '/\. (?:Mailbox deactivated|Blocked: account jane)$/', $conflict);
+    }
+
+    /**
+     * @return array<string, string> the text and the rule that takes it for a dead recipient, "0000" if there is none
      */
     private function knownSenderTexts(): array
     {
@@ -1781,9 +1805,9 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             '550 Verification failed for <news@example.com> 550-The mail server could not deliver mail to news@example.com. The account or domain may not exist, they may be blacklisted, or missing the proper dns entries. 550 Sender verify failed' => '0103',
             '550 5.7.1 Your email was rejected due to having a domain present in the Spamhaus DBL' => '0148',
             '554 5.7.1 <jane@example.net>: Recipient address rejected: blocked using zen.spamhaus.org' => '0148',
-            '554-Transaction failed 554-Reject due to policy restrictions.' => '0221',
+            '554-Transaction failed 554-Reject due to policy restrictions.' => '0000',
             '554 Email rejected due to security policies - https://community.mimecast.com/docs/DOC-1369#554' => '0148',
-            "553 sorry, that domain isn't in my list of allowed rcpthosts (#5.7.1)" => '0191',
+            "553 sorry, that domain isn't in my list of allowed rcpthosts (#5.7.1)" => '0000',
         ];
     }
 
@@ -1853,6 +1877,109 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             static::assertSame($email, $result['email'], $file);
             $this->assertRule('0263', 'defer', 0, $result, $file);
         }
+    }
+
+    public function testRulesWithoutEvidenceNeedAClearCode()
+    {
+        // 'rule_no' => [rule_cat, Diagnostic-Code, message text], the rule 0203 is missing because 0260 has the same text
+        $rules = [
+            '0108' => ['unknown', 'Relay access is prohibited', ''],
+            '0118' => ['dns_unknown', '', 'example.net: Name server timeout'],
+            '0119' => ['dns_unknown', '', 'jane@example.net... Deferred: Connection timed out with example.net.'],
+            '0121' => ['dns_unknown', '', 'jane@example.net... Deferred: Name server: example.net.: host name lookup failure'],
+            '0141' => ['unknown', '', 'jane@example.net... Deferred: No such file or directory'],
+            '0151' => ['unknown', 'Message bounced by administrator', ''],
+            '0175' => ['command_reject', 'Message refused', ''],
+            '0176' => ['other', '', "Delivery to the following recipients failed.\n\n       jane@example.net\n"],
+            '0188' => ['dns_unknown', 'connect to 192.0.2.1: No route to host', ''],
+            '0189' => ['unknown', 'Access denied', ''],
+            '0190' => ['command_reject', 'No permit', ''],
+            '0191' => ['command_reject', 'The policy prohibited the mail that you sent', ''],
+            '0196' => ['inactive', 'Contact abuse@example.net', ''],
+            '0197' => ['command_reject', 'AUTH FAILED', ''],
+            '0199' => ['dns_loop', '', 'MX list for example.net points back to mx.example.com'],
+            '0204' => ['command_reject', 'not local host example.net', ''],
+            '0206' => ['user_reject', 'Sender is not known', ''],
+            '0214' => ['unknown', '', '554 5.0.0 Service unavailable'],
+            '0215' => ['command_reject', 'Unauthorized relay', ''],
+            '0221' => ['command_reject', 'Transaction failed', ''],
+            '0223' => ['command_reject', 'Invalid data in message', ''],
+            '0224' => ['command_reject', 'Local user only', ''],
+            '0225' => ['command_reject', 'You are not permitted to send', ''],
+            '0240' => ['dns_unknown', '', 'jane@example.net... Deferred: No route to host'],
+            '0241' => ['command_reject', 'relay is not allowed', ''],
+            '0245' => ['dns_loop', 'mail for example.net loops back to myself', ''],
+        ];
+
+        // [Status, Diagnostic-Code, does the code say that the address is dead?]
+        $codes = [
+            ['5.0.0', '550 %s', false],
+            ['5.0.0', '550 5.7.1 %s', false],
+            ['5.3.4', '552 5.3.4 %s', false],
+            ['5.0.0', '550 %s, see 5.1.1', false],
+            ['5.0.0', '550 5.1.11 %s', false],
+            // not in the list of codes
+            ['5.1.0', '550 5.1.0 %s', false],
+            ['5.1.4', '550 5.1.4 %s', false],
+            ['5.2.2', '552 5.2.2 %s', false],
+            ['5.4.4', '550 5.4.4 %s', false],
+            ['5.0.0', '550 %s 1550 5.1.1', false],
+            ['5.1.1', '550 %s', true],
+            ['5.0.0', '550 5.1.1 %s', true],
+            ['5.0.0', '550-5.1.10 %s', true],
+            ['5.0.0', '550 %s (#5.1.2)', true],
+            ['5.0.0', '550 5.1.3 %s', true],
+            ['5.0.0', '550 5.1.6 %s', true],
+            ['5.0.0', '550 5.2.1 %s', true],
+            ['5.0.0', '550 5.7.505 %s', true],
+            ['5.0.0', '550 %s 550 5.1.1', true],
+        ];
+
+        foreach ($rules as $ruleNo => $rule) {
+            foreach ($codes as $code) {
+                $result = $this->dsnReport($code[0], 'smtp; ' . \sprintf($code[1], $rule[1]), $rule[2]);
+
+                if ($code[2]) {
+                    $this->assertRule((string) $ruleNo, $rule[0], 1, $result, $ruleNo . ': ' . $code[0] . ' ' . $code[1]);
+                } elseif ((string) $ruleNo === '0119') {
+                    // the next rule has the same number and keeps the recipient
+                    $this->assertRule('0119', 'delayed', 0, $result, $ruleNo . ': ' . $code[0] . ' ' . $code[1]);
+                } else {
+                    $this->assertRule('0000', 'unrecognized', 0, $result, $ruleNo . ': ' . $code[0] . ' ' . $code[1]);
+                }
+            }
+
+            // a temporary code is still clear
+            $this->assertRule('0263', 'defer', 0, $this->dsnReport('4.0.0', 'smtp; ' . $rule[1], $rule[2]), (string) $ruleNo);
+        }
+
+        // [Status, Diagnostic-Code, message text]
+        foreach ([
+            ['5.0.0', 'smtp; 550 5.7.1 Access denied', ''],
+            ['5.0.0', 'smtp; 554 Message refused', ''],
+            ['5.0.0', 'smtp; 554 Transaction failed', ''],
+            ['5.0.0', 'smtp; 550 5.7.1 Contact abuse@example.net', ''],
+            ['5.0.0', 'smtp; connect to 192.0.2.1: No route to host', ''],
+            ['5.0.0', 'smtp; 552 5.3.4 Message size exceeds fixed limit', '554 5.0.0 Service unavailable'],
+        ] as $report) {
+            $this->assertRule('0000', 'unrecognized', 0, $this->dsnReport($report[0], $report[1], $report[2]), \implode(' | ', $report));
+        }
+
+        $this->assertRule('0189', 'unknown', 1, $this->dsnRules('550 5.1.1 Access denied'), '5.1.1');
+        $this->assertRule('0189', 'unknown', 1, $this->dsnRules('550 5.7.505 Access denied, banned recipient'), '5.7.505');
+
+        // Exchange has no Diagnostic-Code
+        $this->assertRule('0176', 'other', 1, $this->dsnReport('5.1.1', '', $rules['0176'][2]), 'Exchange, 5.1.1');
+        $this->assertRule('0000', 'unrecognized', 0, $this->dsnReport('5.2.2', '', $rules['0176'][2]), 'Exchange, 5.2.2');
+
+        // without a Diagnostic-Code only the Status counts, not the codes in the message text
+        $message = "550 5.1.1 Service unavailable\n";
+        $this->assertRule('0000', 'unrecognized', 0, $this->dsnReport('5.3.4', '', $message), $message);
+        $this->assertRule('0214', 'unknown', 1, $this->dsnReport('5.1.1', '', $message), $message);
+
+        // the better rule is not hidden anymore
+        $text = 'host relay.example.net[192.0.2.9] said: 550 5.4.1 Recipient address rejected: Access denied';
+        $this->assertRule('0148', 'unknown', 1, $this->dsnRules($text), $text);
     }
 
     public function testNumbersAreNotTemporaryCodes()
@@ -2010,11 +2137,15 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             '550 5.1.2 <jane@example.net>: Recipient address rejected: Domain not found' => ['0136', 'unknown', '0048', 'unknown'],
             '550 Unrouteable address' => ['0208', 'dns_unknown', '0179', 'unknown'],
             '550 <jane@example.net>: User status is locked.' => ['0228', 'inactive', '0048', 'unknown'],
-            '550 5.7.1 Access-Denied-XM.SSR-001' => ['0189', 'unknown', '0048', 'unknown'],
         ] as $text => $expected) {
             $this->assertRule($expected[0], $expected[1], 1, $this->dsnRules($text), $text);
             $this->assertRule($expected[2], $expected[3], 1, \bmhBodyRules($this->bounceBody($text), ''), $text);
         }
+
+        // "Access denied" alone says nothing about the recipient (the rule for bodies is not changed)
+        $text = '550 5.7.1 Access-Denied-XM.SSR-001';
+        $this->assertRule('0000', 'unrecognized', 0, $this->dsnRules($text), $text);
+        $this->assertRule('0048', 'unknown', 1, \bmhBodyRules($this->bounceBody($text), ''), $text);
 
         $text = '450 4.1.1 <jane@example.net>: Recipient address rejected: undeliverable address: mailbox does not exist';
         $this->assertRule('0263', 'defer', 0, $this->dsnRules($text), $text);
