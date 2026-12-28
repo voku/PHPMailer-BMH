@@ -1677,8 +1677,8 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
                 }
             }
 
-            // without a Diagnostic-Code the texts are not used, so only a broad rule can match
-            $remove = $ruleNo === '0000' ? 0 : 1;
+            // without a Diagnostic-Code rule 0262 does not apply
+            $remove = \in_array($ruleNo, ['0143', '0208'], true) ? 1 : 0;
             $report = "Final-Recipient: rfc822; jane@example.net\r\nAction: failed\r\nStatus: 5.0.0\r\n";
             $answer = "<jane@example.net>:\r\n" . $text . "\r\n";
 
@@ -1741,14 +1741,14 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             // two codes for one recipient
             $result = \bmhDSNRules('', $mta . $jane . $sender . $dead);
 
-            static::assertSame([$ruleNo, $ruleNo === '0000' ? 0 : 1], [$result['rule_no'], $result['remove']], $text);
+            static::assertSame([$ruleNo, \in_array($ruleNo, ['0143', '0208'], true) ? 1 : 0], [$result['rule_no'], $result['remove']], $text);
         }
     }
 
     public function testOtherTextsKeepTheirResult()
     {
         foreach ([
-            '550 5.7.1 Your email has been blocked because of its content' => ['0228', 'inactive', 1],
+            '550 5.7.1 Your email has been blocked because of its content' => ['0000', 'unrecognized', 0],
             '550 5.7.1 Your IP address has been blocked because reverse DNS was not found' => ['0262', 'antispam', 0],
             '550 5.7.1 Recipient address rejected: blocked using zen.spamhaus.org, PTR not found' => ['0262', 'antispam', 0],
             '550 5.7.1 Your domain has been blocked by user' => ['0000', 'unrecognized', 0],
@@ -1765,10 +1765,15 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
     }
 
     /**
-     * Two sender texts were only removed by a rule without evidence and no other rule knows these texts about the recipient.
+     * Some texts about the recipient are not clear enough, or no rule knows them next to these sender texts.
      */
     private function isRemovedConflict(string $conflict): bool
     {
+        // a name between the words, only the sender texts with "No Such User Here" and "Unrouteable address" are still removed
+        if (\preg_match('/User jane\.doe is blocked|mailbox jane: blocked/', $conflict)) {
+            return \preg_match('/No Such User Here|Unrouteable address/', $conflict) === 1;
+        }
+
         $is_rcpthosts = \strpos($conflict, 'allowed rcpthosts') !== false;
         $is_transaction = \strpos($conflict, 'Transaction failed') !== false;
 
@@ -1785,28 +1790,28 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
     }
 
     /**
-     * @return array<string, string> the text and the rule that takes it for a dead recipient, "0000" if there is none
+     * @return array<string, string> the text and the rule for it without rule 0262, only 0143 and 0208 take it for a dead recipient
      */
     private function knownSenderTexts(): array
     {
         return [
-            '550-5.7.1 [192.0.2.1 12] Our system has detected an unusual rate of unsolicited mail originating from your IP address. To protect our users from spam, mail sent from your IP address has been blocked.' => '0228',
-            '550-5.7.28 Gmail has detected an unusual rate of unsolicited mail originating from your IP Netblock. To protect our users from spam, mail sent from your IP Netblock has been blocked.' => '0228',
-            '550-5.7.28 Gmail has detected an unusual rate of unsolicited mail originating from your DKIM domain [example.com 35]. To protect our users from spam, mail sent from your domain has been blocked.' => '0228',
-            '550-5.7.26 This message does not pass authentication checks (SPF and DKIM both do not pass). SPF check for [example.com] does not pass with ip: [192.0.2.1]. To best protect our users from spam, the message has been blocked.' => '0228',
-            "550-5.7.27 Your email has been blocked because SPF authentication didn't pass for this message." => '0228',
-            "550-5.7.29 Your email has been blocked because this message wasn't sent over a TLS connection." => '0228',
-            "550-5.7.30 Your email has been blocked because DKIM authentication didn't pass for this message." => '0228',
-            "550-5.7.32 Your email has been blocked because the sending domain in the From: header isn't aligned with either the authenticated SPF or DKIM organizational domain." => '0228',
-            '550 5.7.1 Your IP address has been blocked' => '0228',
-            '550 5.7.1 Your email address is blocked due to poor reputation' => '0228',
+            '550-5.7.1 [192.0.2.1 12] Our system has detected an unusual rate of unsolicited mail originating from your IP address. To protect our users from spam, mail sent from your IP address has been blocked.' => '0000',
+            '550-5.7.28 Gmail has detected an unusual rate of unsolicited mail originating from your IP Netblock. To protect our users from spam, mail sent from your IP Netblock has been blocked.' => '0000',
+            '550-5.7.28 Gmail has detected an unusual rate of unsolicited mail originating from your DKIM domain [example.com 35]. To protect our users from spam, mail sent from your domain has been blocked.' => '0000',
+            '550-5.7.26 This message does not pass authentication checks (SPF and DKIM both do not pass). SPF check for [example.com] does not pass with ip: [192.0.2.1]. To best protect our users from spam, the message has been blocked.' => '0000',
+            "550-5.7.27 Your email has been blocked because SPF authentication didn't pass for this message." => '0000',
+            "550-5.7.29 Your email has been blocked because this message wasn't sent over a TLS connection." => '0000',
+            "550-5.7.30 Your email has been blocked because DKIM authentication didn't pass for this message." => '0000',
+            "550-5.7.32 Your email has been blocked because the sending domain in the From: header isn't aligned with either the authenticated SPF or DKIM organizational domain." => '0000',
+            '550 5.7.1 Your IP address has been blocked' => '0000',
+            '550 5.7.1 Your email address is blocked due to poor reputation' => '0000',
             '550 Verification failed for <news@example.com> 550-No Such User Here 550 Sender verify failed' => '0143',
             '550 Verification failed for <news@example.com> 550-Unrouteable address 550 Sender verify failed' => '0208',
-            '550 Verification failed for <news@example.com> 550-The mail server could not deliver mail to news@example.com. The account or domain may not exist, they may be blacklisted, or missing the proper dns entries. 550 Sender verify failed' => '0103',
-            '550 5.7.1 Your email was rejected due to having a domain present in the Spamhaus DBL' => '0148',
-            '554 5.7.1 <jane@example.net>: Recipient address rejected: blocked using zen.spamhaus.org' => '0148',
+            '550 Verification failed for <news@example.com> 550-The mail server could not deliver mail to news@example.com. The account or domain may not exist, they may be blacklisted, or missing the proper dns entries. 550 Sender verify failed' => '0000',
+            '550 5.7.1 Your email was rejected due to having a domain present in the Spamhaus DBL' => '0147',
+            '554 5.7.1 <jane@example.net>: Recipient address rejected: blocked using zen.spamhaus.org' => '0216',
             '554-Transaction failed 554-Reject due to policy restrictions.' => '0000',
-            '554 Email rejected due to security policies - https://community.mimecast.com/docs/DOC-1369#554' => '0148',
+            '554 Email rejected due to security policies - https://community.mimecast.com/docs/DOC-1369#554' => '0147',
             "553 sorry, that domain isn't in my list of allowed rcpthosts (#5.7.1)" => '0000',
         ];
     }
@@ -1980,6 +1985,122 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
         // the better rule is not hidden anymore
         $text = 'host relay.example.net[192.0.2.9] said: 550 5.4.1 Recipient address rejected: Access denied';
         $this->assertRule('0148', 'unknown', 1, $this->dsnRules($text), $text);
+    }
+
+    public function testBroadRulesNeedAClearText()
+    {
+        // the words stand in the text, but it does not say that the recipient is dead
+        foreach ([
+            '550 5.7.1 Your address is not whitelisted' => '0000',
+            '550 5.7.1 Invalid SPF record for the domain of your address' => '0000',
+            '550 5.7.1 <jane@example.net>: Invalid SPF record for the domain of your address' => '0000',
+            '550 5.7.1 No valid PTR record for the address 192.0.2.1' => '0000',
+            '550 5.7.1 Unknown sender address' => '0000',
+            '550 5.7.1 <jane@example.net>: Unknown sender address' => '0000',
+            '550 5.7.1 Sender address unknown' => '0000',
+            '550 5.7.1 Sender address rejected.' => '0259',
+            '550 5.7.25 Client host rejected, address not found in DNS' => '0102',
+            '550 5.7.25 IP address not found in reverse DNS' => '0000',
+            '550 5.7.1 <jane@example.net>: Recipient address rejected: Too many messages' => '0000',
+            '550 5.7.1 Bad reputation of your address' => '0000',
+            '550 5.7.1 Email restricted by content policy' => '0000',
+            '550 5.7.1 Email with this attachment is not allowed' => '0000',
+            '550 5.7.1 Message to user rejected, unknown reason' => '0000',
+            '550 Your account has been suspended for sending spam' => '0000',
+            '550 5.7.1 <news@example.com> does not exist, user' => '0000',
+            '550 Superuser disabled' => '0000',
+            '550 5.7.1 <account%unknown%x@example.org>: Sender not permitted' => '0000',
+            '550 5.7.1 Invalid User-Agent' => '0000',
+            '550 5.7.1 IP-address not found' => '0000',
+            '550 5.7.1 non-recipient rejected' => '0000',
+            '550 User joe unknown' => '0000',
+            "5.1.0 - Unknown address error 550-'5.7.1 <jane@example.net>... Access denied' (delivery attempts: 0)" => '0000',
+            // from the comments of the rules 0202, 0220 and 0209
+            '550-"The recipient cannot be verified.  Please check all recipients of this' => '0000',
+            '550 This account is not allowed...jane@example.net' => '0000',
+            '553 mailbox jane@example.net is restricted' => '0000',
+        ] as $text => $ruleNo) {
+            $result = $this->dsnRules($text);
+
+            static::assertSame([$ruleNo, 0], [$result['rule_no'], $result['remove']], $text);
+        }
+
+        // clear texts, most of them are from the comments of the rules
+        foreach ([
+            'User jane (jane@example.net) not listed in public Name & Address Book' => '0103',
+            '554 qq Sorry, no valid recipients (#5.1.3)' => '0185',
+            '554 qq Sorry, no valid recipients' => '0185',
+            '550 - invalid address (#5.5.0)' => '0111',
+            '550 Invalid recipient: <jane@example.net>' => '0111',
+            '550 <jane@example.net>: Invalid User' => '0111',
+            '554 delivery error: dd Sorry your message to jane@example.net cannot be delivered. This account has been disabled or discontinued [#102]. - mta173.mail.tpe.domain.com' => '0114',
+            '550 5.1.1 unknown or illegal alias: jane@example.net' => '0128',
+            '550 unknown or illegal alias: jane@example.net' => '0128',
+            '550 5.7.1 Requested action not taken: mailbox not available' => '0122',
+            '550 Requested action not taken: mailbox unavailable' => '0122',
+            '550 User (jane@example.net) unknown.' => '0125',
+            '553 5.3.0 <jane@example.net>... Addressee unknown, relay=[111.111.111.000]' => '0125',
+            '550 user disabled' => '0114',
+            '550 MAILBOX NOT FOUND' => '0136',
+            '550 Mailbox ( jane@example.net ) not found or inactivated' => '0136',
+            '550 <jane@example.net> recipient rejected' => '0148',
+            '550 <jane@example.net>: Recipient address rejected.' => '0148',
+            '550 #5.1.0 Address rejected.' => '0148',
+            '501 #5.1.1 bad address jane@example.net' => '0160',
+            "5.1.0 - Unknown address error 540-'Error: Wrong recipients' (delivery attempts: 0)" => '0159',
+            '550 Command RCPT User <jane@example.net> not OK' => '0186',
+            '550 5.1.1 <jane@example.net>... email address lookup in domain map failed' => '0195',
+            '550 jane@example.net:user not exist' => '0205',
+            "550 sorry, that recipient doesn't exist (#5.7.1)" => '0205',
+            '550 <jane@example.net>: inactive user' => '0135',
+            '550 jane@example.net Account Inactive' => '0155',
+            '550 User suspended' => '0183',
+            '550 account expired' => '0183',
+            '553 5.3.0 <jane@example.net>... Recipient address no longer exists' => '0184',
+            '550 <jane@example.net>: User status is locked.' => '0228',
+            "550-The email account that you tried to reach\r\n 550-does not exist" => '0205',
+            '550 Recipient(s) unknown' => '0125',
+            '550 Localuser unknown' => '0125',
+        ] as $text => $ruleNo) {
+            $result = $this->dsnRules($text);
+
+            static::assertSame([$ruleNo, 1], [$result['rule_no'], $result['remove']], $text);
+        }
+
+        // these two rules read the message text, also if there is a Diagnostic-Code
+        foreach ([
+            '0107' => ["<jane@example.net>\n503 All recipients are invalid", "<jane@example.net>\n503 The email has an invalid header"],
+            '0244' => ['jane@example.net; Failed; (bad destination mailbox address)', 'Bad reputation of the address'],
+        ] as $ruleNo => $texts) {
+            $result = $this->dsnReport('5.0.0', 'smtp; 550 failed', $texts[0]);
+
+            static::assertSame([(string) $ruleNo, 1], [$result['rule_no'], $result['remove']], $texts[0]);
+            $this->assertRule('0000', 'unrecognized', 0, $this->dsnReport('5.0.0', 'smtp; 550 failed', $texts[1]), $texts[1]);
+        }
+
+        // special characters in the returned address
+        foreach (["o'brien@example.net", 'a%b@example.net', 'user%example.com@example.net', 'a+b.c@example.net', '"a..b"@example.net'] as $address) {
+            foreach (['mailbox %s not found', 'mailbox <%s> not found', "mailbox '%s' not found"] as $text) {
+                $text = \sprintf($text, $address);
+                $report = 'Final-Recipient: rfc822; ' . $address . "\nAction: failed\nStatus: 5.0.0\nDiagnostic-Code: smtp; 550 5.7.1 " . $text . "\n";
+
+                $this->assertRule('0136', 'unknown', 1, \bmhDSNRules('', $report), $report);
+            }
+        }
+
+        // an absurdly long returned address
+        $report = 'Final-Recipient: rfc822; ' . \str_repeat('a', 40000) . "@example.net\nAction: failed\nStatus: 5.0.0\nDiagnostic-Code: smtp; 550 mailbox unavailable\n";
+        $this->assertRule('0122', 'unknown', 1, \bmhDSNRules('', $report), 'long address');
+
+        // a very long domain
+        $text = 'bad destination mailbox address x@b' . \str_repeat('.b', 20000);
+        $this->assertRule('0244', 'unknown', 1, $this->dsnReport('5.0.0', 'smtp; 550 failed', $text), 'long domain');
+
+        // sendmail writes "User unknown" for other reasons, too
+        $message = "   ----- The following addresses had permanent fatal errors -----\n<jane@example.net>\n550 5.1.1 <jane@example.net>... User unknown\n";
+        $text = 'SMTP; 553 http://www.spamhaus.org/query/bl?ip=192.0.2.222';
+        $this->assertRule('0000', 'unrecognized', 0, $this->dsnReport('5.1.3', $text, $message), $text);
+        static::assertSame(1, $this->dsnReport('5.1.3', '', $message)['remove']);
     }
 
     public function testNumbersAreNotTemporaryCodes()
