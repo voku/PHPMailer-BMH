@@ -2103,11 +2103,12 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
         $codes = \array_unique($match[1]);
         // 5.2.1 can also be a mailbox that gets too many mails
         $dead_codes = (array) \preg_grep('/^' . $dead_code . '/', \array_diff($codes, ['5.2.1']));
+        $is_clear_place = $has_dead_code || !$has_diagnostic_code;
         // an IP address behind the code: the answer is about the server of the sender
         $ip = '(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\.?\d)|(?:(?<![\w:])|(?<=ipv6:))(?:[\da-f]{1,4}(?::[\da-f]{1,4})*+::|(?:[\da-f]{1,4}:){7}[\da-f])';
         $has_ip = \preg_match('/(?<![\d.])5\.\d{1,3}\.\d{1,3}(?!\.?\d).*?(?:' . $ip . ')/is', $answer);
         $has_only_dead_codes = $codes !== [] && \count($dead_codes) === \count($codes);
-        $is_dead_code = $has_only_dead_codes && $has_ip === 0 && ($has_dead_code || !$has_diagnostic_code);
+        $is_dead_code = $has_only_dead_codes && $is_clear_place && $has_ip === 0;
 
         // The text has to stand at the start of the answer, only a code and the returned address can stand before it: "MAIL FROM: no such domain"
         // is about the sender. The rule 0130 already knows "Host unknown".
