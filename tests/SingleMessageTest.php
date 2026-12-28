@@ -1512,6 +1512,9 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             '550 5.7.606 Access denied, banned sending IP [192.0.2.1].' => '0259',
             '550 5.7.708 Service unavailable. Access denied, traffic not accepted from this IP.' => '0259',
             '554 5.7.1 <unknown[192.0.2.1]>: Client host rejected: Access denied' => '0259',
+            "550-5.7.26 This mail is unauthenticated, which poses a security risk to the\r\n sender and Gmail users, and has been blocked. The sender must authenticate with\r\n at least one of SPF or DKIM." => '0259',
+            '550 5.7.1 <jane@example.net>: Recipient address rejected: Rejected by SPF: 192.0.2.1 is not a designated mailserver for news@example.com' => '0259',
+            '550 5.7.510 Access denied, example.net does not accept email over IPv6' => '0259',
             // sender address refused
             '450 4.1.8 <news@example.com>: Sender address rejected: Domain not found' => '0259',
             '550 5.1.8 <news@example.com>: Sender address rejected: Domain not found' => '0259',
@@ -1554,9 +1557,81 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
         foreach ([
             '450 4.2.0 <jane@example.net>: Recipient address rejected: Greylisted, see http://postgrey.schweikert.ch/help/example.net.html',
             "451 4.7.1 <jane@example.net>: Recipient address rejected:\r\n Greylisting in effect, please come back later",
+            '450 4.2.0 <jane@example.net>: Recipient address rejected: Service is unavailable, try again later (greylisted)',
+            "450 4.1.1 <jane@example.net>: Recipient address rejected: unverified\r\n address: Address verification in progress",
+            '450 4.1.1 <jane@example.net>: Recipient address rejected: unverified address: connect to mx.example.net[192.0.2.3]:25: Connection timed out',
         ] as $text) {
             $this->assertRule('0261', 'defer', 0, $this->dsnRules($text), $text);
             $this->assertRule('0000', 'unrecognized', 0, \bmhBodyRules($this->bounceBody($text), ''), $text);
+        }
+    }
+
+    public function testSenderProblemsInBodiesWithoutDeliveryReport()
+    {
+        foreach ([
+            "550-5.7.26 Unauthenticated email from example.com is not accepted due to domain's\r\n DMARC policy.",
+            '550-5.7.25 [192.0.2.1] The IP address sending this message does not have a PTR record setup',
+            '550 5.7.1 Service unavailable; Client host [192.0.2.1] blocked using zen.spamhaus.org',
+            "550 5.7.1 Unfortunately, messages from [192.0.2.1] weren't sent. Please contact your Internet service provider since part of their network is on our block list (S3150).",
+            '550 5.7.750 Service unavailable. Client blocked from sending from unregistered domains',
+            '550 SPF check failed.',
+            '550 Sender verify failed',
+        ] as $text) {
+            $body = \bmhBodyRules($this->bounceBody($text), '');
+
+            $this->assertRule('0258', 'antispam', 0, $body, $text);
+            static::assertSame('jane@example.net', $body['email'], $text);
+
+            // a delivery report with only this text did not remove the recipient before
+            static::assertSame(0, $this->dsnRules($text)['remove'], $text);
+
+            // the result belongs to the first recipient, also if its answer is wrapped
+            foreach (['in reply to', "in reply\r\n    to"] as $words) {
+                $dead = \str_replace('in reply to', $words, $this->bounceBody('550 5.4.1 Recipient address rejected: Access denied'));
+
+                $this->assertRule('0048', 'unknown', 1, \bmhBodyRules($dead . $this->bounceBody($text), ''), $dead . $text);
+            }
+        }
+    }
+
+    /**
+     * Gmail repeats the code in each line of its answer, so it can be at every position of the text.
+     */
+    public function testSenderProblemsWithRepeatedCode()
+    {
+        foreach ([
+            ['5.7.26', 'Your email has been blocked because the sender is unauthenticated. Gmail requires all senders to authenticate'],
+            ['5.7.26', 'This mail is unauthenticated, which poses a security risk to the sender and Gmail users, and has been blocked. The sender must authenticate'],
+            ['5.7.26', 'This mail has been blocked because the sender is unauthenticated. Gmail requires all senders to authenticate with either SPF or DKIM. Authentication results: DKIM = did not pass'],
+            ['5.7.26', "Unauthenticated email from example.com is not accepted due to domain's DMARC policy. Please contact the administrator of example.com domain if this was a legitimate mail. To learn about the DMARC initiative, go to https://support.google.com/mail/?p=DmarcRejection"],
+            ['5.7.1', "Unauthenticated email from example.com is not accepted due to domain's DMARC policy."],
+            ['5.7.25', 'The IP address sending this message does not have a PTR record setup'],
+            ['5.7.1', 'The IP address sending this message does not have a PTR record setup'],
+            ['5.7.1', 'Gmail has detected that this message is likely suspicious due to the very low reputation of the sending IP address. To best protect our users from spam, the message has been blocked.'],
+        ] as list($code, $text)) {
+            $words = \explode(' ', $text);
+
+            for ($i = 1, $count = \count($words); $i < $count; ++$i) {
+                foreach ([' ', "\r\n    "] as $space) {
+                    $answer = '550-' . $code . ' ' . \implode(' ', \array_slice($words, 0, $i))
+                        . $space . '550-' . $code . ' ' . \implode(' ', \array_slice($words, $i));
+
+                    static::assertSame(0, $this->dsnRules($answer)['remove'], $answer);
+
+                    $body = \bmhBodyRules($this->bounceBody($answer), '');
+
+                    static::assertSame('antispam', $body['rule_cat'], $answer);
+                    static::assertSame(0, $body['remove'], $answer);
+                }
+            }
+        }
+
+        // no broad rule removes the recipient here, so the report stays unrecognized
+        foreach ([
+            "550-5.7.1 this message is likely suspicious due to the very low\r\n 550 5.7.1 reputation of the sending IP address.",
+            "550-5.7.26 Unauthenticated email from example.com is not accepted due to domain's DMARC policy.",
+        ] as $text) {
+            $this->assertRule('0000', 'unrecognized', 0, $this->dsnRules($text), $text);
         }
     }
 
@@ -1599,6 +1674,7 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             '550 5.7.505 Access denied, banned recipient' => ['0189', 'unknown', '0048', 'unknown'],
             '550 5.1.1 <jane@example.net>: Recipient address rejected: User unknown in virtual mailbox table' => ['0128', 'unknown', '0236', 'unknown'],
             '550 5.1.1 <jane@example.net>: Recipient address rejected: User unknown in local recipient table' => ['0128', 'unknown', '0236', 'unknown'],
+            '550 5.1.1 <jane@example.net>: Recipient address rejected: undeliverable address: host mx.example.net[192.0.2.3] said: 550 5.1.1 User unknown' => ['0125', 'unknown', '0236', 'unknown'],
             '550 5.7.1 <jane@example.net>: Recipient address rejected: Access denied' => ['0148', 'unknown', '0048', 'unknown'],
             '550 5.1.2 <jane@example.net>: Recipient address rejected: Domain not found' => ['0136', 'unknown', '0048', 'unknown'],
             '550 Unrouteable address' => ['0208', 'dns_unknown', '0179', 'unknown'],
@@ -1608,6 +1684,9 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             $this->assertRule($expected[0], $expected[1], 1, $this->dsnRules($text), $text);
             $this->assertRule($expected[2], $expected[3], 1, \bmhBodyRules($this->bounceBody($text), ''), $text);
         }
+
+        $text = '450 4.1.1 <jane@example.net>: Recipient address rejected: undeliverable address: mailbox does not exist';
+        $this->assertRule('0148', 'unknown', 1, $this->dsnRules($text), $text);
 
         // neither the name nor the address of the reporting host says something about the sender
         foreach (['relay.example.net[192.0.2.9]', 'mx.example.net[25.5.1.8]'] as $host) {
