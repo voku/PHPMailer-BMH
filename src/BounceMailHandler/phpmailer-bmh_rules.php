@@ -27,7 +27,7 @@
 '---------------------------------------------------------------------------'
 
 /**
- * next rule number (BODY): 0262 <br />
+ * next rule number (BODY): 0263 <br />
  * default category:        unrecognized: <br />
  * default rule no.:        0000 <br />
  */
@@ -650,6 +650,100 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          */
         switch ($action) {
             case 'failed':
+                // Known texts about the sender (rule 0262) that a broad rule below takes for a dead recipient.
+                // They only count in the Diagnostic-Code of the returned recipient and if nothing else in it says that the recipient is dead.
+                $sender_rejected = false;
+
+                // only a quick check, most reports have none of these words
+                if ($diag_code !== $dsn_msg && \preg_match('/blocked|spamhaus|policy|policies|rcpthosts|verify/i', $diag_code)) {
+                    $sender_texts = [
+                        // Gmail
+                        'unusual rate of unsolicited mail originating from your (?:ip address|ip netblock|dkim domain)\b.{0,300}has been blocked',
+                        // reputation of the sender
+                        'your ip address has been blocked',
+                        'your email address is blocked due to poor reputation',
+                        // Spamhaus and other block lists
+                        'your email was rejected due to having a domain present in the spamhaus dbl',
+                        'recipient address rejected: blocked using \S',
+                        // GMX
+                        'transaction failed.{0,60}reject due to policy restrictions',
+                        // Mimecast
+                        'email rejected due to security policies',
+                        // qmail
+                        'that domain isn\'t in my list of allowed rcpthosts',
+                    ];
+
+                    // some words between, but in the same sentence and not "your IP address has been blocked, ... not found"
+                    $in_sentence = '(?:(?!\bblocked\b|\brejected:)[^.]|\.(?=\S)){0,60}';
+                    $dead_texts = [
+                        '(?:invalid|no such) (?:user|account|mailbox|address|recipient)',
+                        'unknown (?:user|recipient|address)',
+                        '(?:user|recipient|address) unknown',
+                        'does not exist',
+                        'no mailbox here by that name',
+                        'not a valid mailbox',
+                        'not our customer',
+                        // "account ... inactive"
+                        '\b(?:user|account|mailbox)\b.{0,60}\b(?:inactive|suspended)\b',
+                        '\b(?:inactive|suspended) (?:user|account|mailbox)\b',
+                        // "account ... expired"
+                        '\b(?:user|account|mailbox)\b' . $in_sentence . '\b(?:expired|disabled|closed|deactivated|discontinued)\b',
+                        '\b(?:expired|disabled|closed|deactivated|discontinued) (?:user|account|mailbox)\b',
+                        // "address ... not found"
+                        '\b(?:user|account|mailbox|recipient|address)\b' . $in_sentence . '\b(?:not found|no longer exists)\b',
+                        // "mailbox ... unavailable"
+                        '\bmailbox\b.{0,60}\b(?:not found|unavailable|disabled)\b',
+                        '\bunavailable mailbox\b',
+                        // "account ... locked"
+                        '\b(?:user|account|mailbox|recipient)\b.{0,60}\blocked\b',
+                        '\blocked (?:user|account|mailbox|recipient)\b',
+                        // "account ... blocked", but not "account: your IP address has been blocked" or "recipient address rejected: blocked using"
+                        '\b(?:user|account|mailbox|recipient)\b(?:(?!\byour |\brejected:)[^.]|\.(?=\w)){0,60}\bblocked\b',
+                        '\bblocked:? (?:user|account|mailbox|recipient)\b',
+                    ];
+
+                    // the text can be wrapped and the code can be repeated in each line
+                    $text = (string) \preg_replace('/\s+(?:[45]\d\d[ -](?:[45]\.\d+\.\d+\s+)?)?/', ' ', $diag_code);
+                    // Exim: these words are about the sender
+                    $text = (string) \preg_replace('/(verification failed for .{0,600}?)(?:no such user here|unrouteable address|the account or domain may not exist)(.{0,600}?sender verify failed)/i', '$1$2', $text, 1, $is_exim_text);
+
+                    // Gmail: these texts only count with their code
+                    $is_gmail_auth_text = \preg_match('/(?<![\d.])5\.7\.26(?!\.?\d)/', $diag_code) && \preg_match('/this message does not pass authentication checks.{0,600}the message has been blocked/i', $text);
+                    $is_gmail_bulk_text = \preg_match('/(?<![\d.])5\.7\.(?:27|29|30|32)(?!\.?\d)/', $diag_code) && \preg_match('/your email has been blocked because/i', $text);
+                    $is_sender_text = $is_exim_text || $is_gmail_auth_text || $is_gmail_bulk_text || \preg_match('/' . \implode('|', $sender_texts) . '/i', $text);
+
+                    // an address can stand between the words
+                    $text = (string) \preg_replace('/\s*[<(\[]?[^\s<>()\[\],:;=]+@[\w-]+(?:\.[\w-]+)*[>)\]]?:?\s*/', ' ', $text);
+                    $is_dead_code = \preg_match('/(?<![\d.])5\.(?:1\.1|1\.10|2\.1)(?!\.?\d)/', $diag_code);
+                    $is_dead_recipient = $is_dead_code || \preg_match('/' . \implode('|', $dead_texts) . '/i', $text);
+
+                    $sender_rejected = $is_sender_text && !$is_dead_recipient;
+                }
+
+                // the Diagnostic-Code has to belong to the returned recipient
+                if ($sender_rejected) {
+                    \preg_match('/^(?:Original|Final)-Recipient:.*?(?=\n[ \t\r]*\n|\z)/ims', $dsn_report, $match);
+                    $block = $match[0] ?? '';
+
+                    $has_code = \stripos($block, "\nDiagnostic-Code:" . \rtrim($diag_code)) !== false;
+                    $is_single = \preg_match_all('/^Final-Recipient:/im', $block) < 2 && \preg_match_all('/^Diagnostic-Code:/im', $block) === 1;
+
+                    // read the addresses in the same way as "$result['email']"
+                    $has_address = false;
+                    \preg_match_all('/^(?:Original|Final)-Recipient:\s*rfc822;(.*)/im', $block, $match);
+
+                    foreach ($match[1] as $address) {
+                        /** @noinspection PhpUsageOfSilenceOperatorInspection */
+                        $address = @\imap_rfc822_parse_adrlist(\trim($address, "<> \t\r\n\0\x0B"), 'default.domain.name');
+
+                        if (isset($address[0]->host) && \strcasecmp($address[0]->mailbox . '@' . $address[0]->host, $result['email']) === 0) {
+                            $has_address = true;
+                        }
+                    }
+
+                    $sender_rejected = $has_code && $has_address && $is_single;
+                }
+
                 /* rule: full
                  * sample:
                  *   Diagnostic-Code: X-Postfix; me.domain.com platform: said: 552 5.2.2 Over
@@ -789,6 +883,17 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
                 elseif (\preg_match('/recipient\s+address\s+rejected:\s+(?:greylist|unverified\s+address|[^:]{0,80}\(greylisted\))/i', $diag_code)) {
                     $result['rule_cat'] = 'defer';
                     $result['rule_no'] = '0261';
+                } /* rule: antispam, the sender was rejected, not the recipient
+                 * sample 1:
+                 *   Diagnostic-Code: smtp; 550-5.7.1 Our system has detected an unusual rate of unsolicited mail originating from your IP address. To protect our users from spam, mail sent from your IP address has been blocked.
+                 * sample 2:
+                 *   Diagnostic-Code: smtp; 550-Verification failed for <xxxxx@yourdomain.com> 550-No Such User Here 550 Sender verify failed
+                 * sample 3:
+                 *   Diagnostic-Code: SMTP; 553 sorry, that domain isn't in my list of allowed rcpthosts (#5.7.1)
+                 */
+                elseif ($sender_rejected) {
+                    $result['rule_cat'] = 'antispam';
+                    $result['rule_no'] = '0262';
                 } /* rule: unknown
          * sample:
          *   Diagnostic-Code: X-Notes; User xxxxx (xxxxx@yourdomain.com) not listed in public Name & Address Book
