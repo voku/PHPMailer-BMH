@@ -643,8 +643,9 @@ class BounceMailHandler
 
             // process bounces by rules
             $result = bmhDSNRules($dsnMsg, $dsnReport, $this->debugDsnRule);
-            // the report is not in the second part
-            if ($result['rule_no'] === '0000' && $result['email'] === '' && \in_array($result['action'], ['', 'failed'], true)) {
+            // the report is not in the second part, or it does not name the recipient
+            $is_failed = \in_array($result['action'], ['', 'failed'], true) && \strpos((string) $result['status_code'], '4') !== 0;
+            if ($result['rule_no'] === '0000' && $result['email'] === '' && $is_failed) {
                 $result = bmhBodyRules($dsnMsg, null, $this->debugBodyRule, $header);
             }
             $result = \is_callable($this->customDSNRulesCallback) ? \call_user_func($this->customDSNRulesCallback, $result, $dsnMsg, $dsnReport, $this->debugDsnRule) : $result;

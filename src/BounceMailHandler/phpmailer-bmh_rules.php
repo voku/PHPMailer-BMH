@@ -597,6 +597,11 @@ function bmhBodyRules($body, /** @noinspection PhpUnusedParameterInspection */ $
                 break;
             }
         }
+        // a temporary code before the address
+        $notice_result = $answer_result['remove'] === 1 && isset($found['answers'][1]) ? $read_answer($found['recipient'], $found['answers'][1]) : $answer_result;
+        if ($notice_result['rule_no'] === '0263') {
+            $answer_result = \array_merge($notice_result, ['email' => $found['recipient']]);
+        }
     }
 
     // the mail server still tries it, or the failure is only temporary
@@ -717,8 +722,13 @@ function bmhFindRecipient($body, $sender = '', $email = ''): array
         });
     }
 
-    // all texts from this address to the next recipient
+    // "550 <news@example.com>: ..." is a part of the answer, but "<news@example.com>: ..." is the next recipient, also if it is the sender
     $is_possible = \array_flip($possible);
+    $named = \array_filter($named, static function (array $address) use ($is_possible, $notice): bool {
+        return isset($is_possible[\strtolower($address[0])]) || !\preg_match('/\G(?:<<<|<--)?[ \t>*|-]*+[45]\d\d/', $notice, $match, 0, $address[1]);
+    });
+
+    // all texts from this address to the next recipient
     $recipient = '';
     $texts = [];
     $from = null;
@@ -727,7 +737,7 @@ function bmhFindRecipient($body, $sender = '', $email = ''): array
         if ($is_wanted && $from === null) {
             $recipient = $recipient === '' ? $name : $recipient;
             $from = $position;
-        } elseif (!$is_wanted && $from !== null && isset($is_possible[\strtolower($name)])) {
+        } elseif (!$is_wanted && $from !== null) {
             $texts[] = \substr($notice, $from, $position - $from);
             $from = null;
         }
@@ -739,7 +749,7 @@ function bmhFindRecipient($body, $sender = '', $email = ''): array
     $texts = (array) \preg_replace('/^[\s>*|-]*+(?:RCPT TO:\s*+)?[<"\']?' . \preg_quote($recipient, '/') . '[\s>"\':]*+/i', '', $texts);
 
     $answers = $recipient === '' ? [] : [\implode("\n", $texts)];
-    if (\count($possible) === 1) {
+    if (\count($possible) === 1 && \array_diff(\array_map('strtolower', \array_column($named, 0)), $possible) === []) {
         // the reason can also stand before the address
         $answers[] = $notice;
     }
@@ -2093,18 +2103,19 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
         $codes = \array_unique($match[1]);
         // 5.2.1 can also be a mailbox that gets too many mails
         $dead_codes = (array) \preg_grep('/^' . $dead_code . '/', \array_diff($codes, ['5.2.1']));
+        $is_clear_place = $has_dead_code || !$has_diagnostic_code;
         // an IP address behind the code: the answer is about the server of the sender
         $ip = '(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\.?\d)|(?:(?<![\w:])|(?<=ipv6:))(?:[\da-f]{1,4}(?::[\da-f]{1,4})*+::|(?:[\da-f]{1,4}:){7}[\da-f])';
         $has_ip = \preg_match('/(?<![\d.])5\.\d{1,3}\.\d{1,3}(?!\.?\d).*?(?:' . $ip . ')/is', $answer);
         $has_only_dead_codes = $codes !== [] && \count($dead_codes) === \count($codes);
-        $is_dead_code = $has_only_dead_codes && !$has_ip && ($has_dead_code || !$has_diagnostic_code);
+        $is_dead_code = $has_only_dead_codes && $is_clear_place && $has_ip === 0;
 
         // The text has to stand at the start of the answer, only a code and the returned address can stand before it: "MAIL FROM: no such domain"
         // is about the sender. The rule 0130 already knows "Host unknown".
         $own_address = \strlen($result['email']) > 320 ? '(?!)' : \preg_quote($result['email'], '/');
         // A problem with our own domain would hit every recipient, so each word about the sender or its server is enough to keep them:
         // "Invalid sender", "in reply to MAIL FROM command", "HELO", Exim: "Verification failed for <news@example.com>"
-        $is_sender_answer = \preg_grep('/^5\.7\./', $codes) !== [] || \preg_match('/\bsenders?\b|\bmail\s+from\b|\b(?:helo|ehlo)\b|verification\s+failed/i', $answer) === 1;
+        $is_sender_answer = \preg_grep('/^5\.(?:7\.|2\.[23]$|3\.4$)/', $codes) !== [] || \preg_match('/\bsenders?\b|\bmail\s+from\b|\b(?:helo|ehlo)\b|verification\s+failed/i', $answer) === 1;
         // these lines are no new answer: a line after an address, a line after a code and a colon, and a line that goes on in lower case
         $lines = (string) \preg_replace(['/[^\S\n]*+\n\s*+/', '/(@[^\s@)]++)\n(?![45]\d\d[ -])/', '/^(?:.*: )?[45]\d\d[ -].*+(?<=:)\K\n(?![45]\d\d[ -])/m', '/(?<![.):!])\n(?=[a-z])/', '/[^\S\n]++/'], ["\n", '$1 ', ' ', ' ', ' '], \trim($answer));
         if (\preg_match('/(?<![\w-])[45]\d\d-(?!\d{3})/', $lines)) {
