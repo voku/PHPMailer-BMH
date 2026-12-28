@@ -696,6 +696,52 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          */
         switch ($action) {
             case 'failed':
+                // Clear texts about a dead recipient, the broad rules below need one of them or a clear code.
+                // The words have to stand next to each other: "User unknown", but not "address ... not ... listed".
+                // "\x01" is the returned address (with or without quotes), other addresses say nothing about it
+                $own_address = '"?' . \preg_replace('/@([^@]*)$/', '"?@$1', \preg_quote($result['email'], '/'));
+                if (\strlen($result['email']) > 320) {
+                    // no real address is so long, and it could be too long for a regular expression
+                    $own_address = '(?!)';
+                }
+                $simplify = [
+                    '/\x01/' => ' ',
+                    '/(?<![^\s<>()\[\]"\':,;=])' . $own_address . '(?![\w-]|\.\w)/i' => " \x01 ",
+                    '/(?<![^\s<>()\[\]":,;=])(?:[^\s<>()\[\]":,;=@]++@)++[\w-]++(?:\.[\w-]++)*+/' => ' ',
+                    // the text can be wrapped and the code can be repeated in each line
+                    '/\s+(?:[45]\d\d[ -](?:[45]\.\d+\.\d+\s+)?)?/' => ' ',
+                    '/[\s<>()\[\]"\':]+/' => ' ',
+                ];
+
+                // not a part of a word like "non-user", but "550-User"
+                $word = '(?<![a-z]-)\b';
+                // "recipients", "Recipient(s)", "account for <address>", "recipient address", "user status", "account that you tried to reach"
+                $recipient = '(?<!\byour )' . $word . '(?:(?:local)?user|account|mail-?box|recipient|addressee|alias|rcpt)(?:e?s| s)?\b(?: for)?(?: address)?(?: status)?(?: that you tried to reach)?';
+                // not "sender address" or "IP address"
+                $address = '(?<!\byour )(?<!\bfrom )(?<!\bsender )(?<!\bclient )(?<!\bsource )(?<!\bhost )(?<!\bip )' . $word . 'address(?:es)?';
+                $is = '(?: \x01)?(?: (?:is|are|was|has been|have been))?';
+                $not_exist = '(?:(?:does |do |did )?not|doesn t|don t|didn t|no longer) exists?';
+                $clear_texts = [
+                    $recipient . $is . ' (?:unknown|invalid|inactive|disabled|discontinued|deactivated|suspended|expired|closed|locked|blocked(?! using| by)|not found|not ok|' . $not_exist . ')',
+                    $address . $is . ' (?:unknown|invalid|not found(?! in dns)|' . $not_exist . ')',
+                    $word . '(?:unknown|invalid|illegal|bad|non-?existent|no such|no valid|not a valid)(?: or illegal)? (?:' . $recipient . '|address(?:es)?(?! error))',
+                    $word . '(?:inactive|disabled|deactivated|suspended|expired|closed|locked|blocked) ' . $recipient,
+                    '\x01 ' . $not_exist,
+                    // without any other reason after it
+                    $address . ' rejected\.? *$',
+                    $word . 'recipient(?: \x01)? rejected',
+                    $word . 'recipient address rejected access denied',
+                    $word . 'not listed in public name & address book',
+                    $word . 'not an active address',
+                    $word . 'bad destination mailbox address',
+                    $word . 'mailbox(?: \x01)? (?:unavailable|not available)',
+                ];
+                $clear_texts = '/(?:' . \implode('|', $clear_texts) . ')(?![\w-])/i';
+
+                $texts = (array) \preg_replace(\array_keys($simplify), \array_values($simplify), [$diag_code, $dsn_msg]);
+                $has_clear_diagnostic = $has_clear_code || \preg_match($clear_texts, $texts[0] ?? '');
+                $has_clear_message = $has_clear_code || \preg_match($clear_texts, $texts[1] ?? '');
+
                 // Known texts about the sender (rule 0262) that a broad rule below takes for a dead recipient.
                 // They only count in the Diagnostic-Code of the returned recipient and if nothing else in it says that the recipient is dead.
                 $sender_rejected = false;
@@ -944,7 +990,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: X-Notes; User xxxxx (xxxxx@yourdomain.com) not listed in public Name & Address Book
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user)(.*)not(.*)list/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user)(.*)not(.*)list/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0103';
                 } /* rule: unknown
@@ -969,7 +1015,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: SMTP; 554 qq Sorry, no valid recipients (#5.1.3)
          */
-                elseif (\preg_match('/no.*valid.*(?:alias|account|recipient|address|email|mailbox|user)/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/no.*valid.*(?:alias|account|recipient|address|email|mailbox|user)/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0185';
                 } /* rule: unknown
@@ -980,14 +1026,14 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample 3:
          *   Diagnostic-Code: SMTP; 550 <xxxxx@yourdomain.com>: Invalid User
          */
-                elseif (\preg_match('/Invalid.*(?:alias|account|recipient|address|email|mailbox|user)/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/Invalid.*(?:alias|account|recipient|address|email|mailbox|user)/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0111';
                 } /* rule: unknown
          * sample:
          *   Diagnostic-Code: SMTP; 554 delivery error: dd Sorry your message to xxxxx@yourdomain.com cannot be delivered. This account has been disabled or discontinued [#102]. - mta173.mail.tpe.domain.com
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*(?:disabled|discontinued)/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*(?:disabled|discontinued)/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0114';
                 } /* rule: unknown
@@ -1001,7 +1047,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: SMTP; 550 5.1.1 unknown or illegal alias: xxxxx@yourdomain.com
          */
-                elseif (\preg_match('/(?:unknown|illegal).*(?:alias|account|recipient|address|email|mailbox|user)/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:unknown|illegal).*(?:alias|account|recipient|address|email|mailbox|user)/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0128';
                 } /* rule: unknown
@@ -1010,7 +1056,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample 2:
          *   Diagnostic-Code: SMTP; 550 5.7.1 Requested action not taken: mailbox not available
          */
-                elseif (\preg_match("/(?:alias|account|recipient|address|email|mailbox|user).*(?:un|not\s+)available/is", $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match("/(?:alias|account|recipient|address|email|mailbox|user).*(?:un|not\s+)available/is", $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0122';
                 } /* rule: unknown
@@ -1026,7 +1072,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample 2:
          *   Diagnostic-Code: SMTP; 553 5.3.0 <xxxxx@yourdomain.com>... Addressee unknown, relay=[111.111.111.000]
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*unknown/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*unknown/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0125';
                 } /* rule: unknown
@@ -1035,7 +1081,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample 2:
          *   Diagnostic-Code: SMTP; 452 4.2.1 mailbox temporarily disabled: xxxxx@yourdomain.com
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*disabled/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*disabled/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0133';
                 } /* rule: unknown
@@ -1051,7 +1097,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample 2:
          *   Diagnostic-Code: SMTP; 550 Mailbox ( xxxxx@yourdomain.com ) not found or inactivated
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*NOT FOUND/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*NOT FOUND/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0136';
                 } /* rule: unknown
@@ -1070,7 +1116,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          *   <<< 550 <xxxxx@yourdomain.com> recipient rejected
          *   550 5.1.1 xxxxx@yourdomain.com... User unknown
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*reject/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*reject/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0148';
                 } /* rule: unknown
@@ -1107,7 +1153,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample 2:
          *   Diagnostic-Code: SMTP; 501 #5.1.1 bad address xxxxx@yourdomain.com
          */
-                elseif (\preg_match('/(?:unknown|bad).*(?:alias|account|recipient|address|email|mailbox|user)/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:unknown|bad).*(?:alias|account|recipient|address|email|mailbox|user)/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0160';
                 } /* rule: unknown
@@ -1121,7 +1167,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: SMTP; 550 Command RCPT User <xxxxx@yourdomain.com> not OK
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*not OK/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*not OK/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0186';
                 } /* rule: unknown
@@ -1135,7 +1181,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: SMTP; 550 5.1.1 <xxxxx@yourdomain.com>... email address lookup in domain map failed
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*lookup.*fail/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*lookup.*fail/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0195';
                 } /* rule: unknown
@@ -1149,7 +1195,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: SMTP; 550-"The recipient cannot be verified.  Please check all recipients of this
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*cannot be verified/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*cannot be verified/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0202';
                 } /* rule: unknown
@@ -1165,7 +1211,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample 2:
          *   Diagnostic-Code: SMTP; 550 sorry, that recipient doesn't exist (#5.7.1)
          */
-                elseif (\preg_match("/(?:alias|account|recipient|address|email|mailbox|user).*(?:n't|not) exist/is", $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match("/(?:alias|account|recipient|address|email|mailbox|user).*(?:n't|not) exist/is", $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0205';
                 } /* rule: unknown
@@ -1179,7 +1225,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: SMTP; 550 This account is not allowed...xxxxx@yourdomain.com
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*is not allowed/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*is not allowed/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0220';
                 } /* rule: unknown
@@ -1193,14 +1239,14 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: SMTP; 550 <xxxxx@yourdomain.com>: inactive user
          */
-                elseif (\preg_match('/inactive.*(?:alias|account|recipient|address|email|mailbox|user)/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/inactive.*(?:alias|account|recipient|address|email|mailbox|user)/is', $diag_code)) {
                     $result['rule_cat'] = 'inactive';
                     $result['rule_no'] = '0135';
                 } /* rule: inactive
          * sample:
          *   Diagnostic-Code: SMTP; 550 xxxxx@yourdomain.com Account Inactive
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*Inactive/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*Inactive/is', $diag_code)) {
                     $result['rule_cat'] = 'inactive';
                     $result['rule_no'] = '0155';
                 } /* rule: inactive
@@ -1223,14 +1269,14 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample 2:
          *   Diagnostic-Code: SMTP; 550 account expired
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*(?:suspend|expire)/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*(?:suspend|expire)/is', $diag_code)) {
                     $result['rule_cat'] = 'inactive';
                     $result['rule_no'] = '0183';
                 } /* rule: inactive
          * sample:
          *   Diagnostic-Code: SMTP; 553 5.3.0 <xxxxx@yourdomain.com>... Recipient address no longer exists
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*no longer exist/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*no longer exist/is', $diag_code)) {
                     $result['rule_cat'] = 'inactive';
                     $result['rule_no'] = '0184';
                 } /* rule: inactive
@@ -1244,14 +1290,14 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: SMTP; 553 mailbox xxxxx@yourdomain.com is restricted
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*restrict/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*restrict/is', $diag_code)) {
                     $result['rule_cat'] = 'inactive';
                     $result['rule_no'] = '0209';
                 } /* rule: inactive
          * sample:
          *   Diagnostic-Code: SMTP; 550 <xxxxx@yourdomain.com>: User status is locked.
          */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*locked/is', $diag_code)) {
+                elseif ($has_clear_diagnostic && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*locked/is', $diag_code)) {
                     $result['rule_cat'] = 'inactive';
                     $result['rule_no'] = '0228';
                 } /* rule: user_reject
@@ -1585,7 +1631,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
                  *   <<< 503 All recipients are invalid
                  *   554 5.0.0 Service unavailable
                  */
-                elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user)(?:.*)invalid/i', $dsn_msg)) {
+                elseif ($has_clear_message && \preg_match('/(?:alias|account|recipient|address|email|mailbox|user)(?:.*)invalid/i', $dsn_msg)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0107';
                 } /* rule: unknown
@@ -1618,7 +1664,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          *   - These recipients of your message have been processed by the mail server:
          *   xxxxx@yourdomain.com; Failed; 5.1.1 (bad destination mailbox address)
          */
-                elseif (\preg_match('/bad.*(?:alias|account|recipient|address|email|mailbox|user)/i', $dsn_msg)) {
+                elseif ($has_clear_message && \preg_match('/bad.*(?:alias|account|recipient|address|email|mailbox|user)/i', $dsn_msg)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0244';
                 } /* rule: full
@@ -1790,7 +1836,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
                  * sample 2:
                  *   550 5.1.1 xxxxx@yourdomain.com... User unknown
                  */
-                elseif (\preg_match('/(?:User unknown|Unknown user)/i', $dsn_msg)) {
+                elseif (!$has_diagnostic_code && \preg_match('/(?:User unknown|Unknown user)/i', $dsn_msg)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0193';
                 } /* rule: unknown
