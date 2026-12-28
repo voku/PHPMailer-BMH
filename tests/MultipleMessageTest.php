@@ -19,9 +19,9 @@ final class MultipleMessageTest extends \PHPUnit\Framework\TestCase
             // @todo review
             'bouncehammer/17-messages.eml' => [
                 37,
-                35,
-                2,
-                35,
+                27,
+                10,
+                27,
                 0,
             ],
             // @todo review

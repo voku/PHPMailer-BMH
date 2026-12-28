@@ -653,6 +653,30 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
 
     $result['diagnostic_code'] = $diag_code;
 
+    // ======= codes of the recipient ======
+    // the codes in "$dsn_msg" do not count, they can belong to another recipient
+    $has_diagnostic_code = $diag_code !== $dsn_msg;
+    // at the start, after "said: " or in "(#4.4.1)", but not "ticket 450" or "server 4.5.6"
+    $position = '(?:^(?:\s*[\w-]+\s*;)?\s*|:\s+|\()';
+
+    // temporary: 4xx or 4.x.x
+    $temporary_code = '#?4\.\d{1,3}\.\d{1,3}(?!\.?\d)';
+    $code = '4\d\d(?=[\s:-]|$)|(?:[45]\d\d[\s-]+)?' . $temporary_code;
+    $code_pair = '(?<![\d.])4\d\d[\s-]+' . $temporary_code;
+    $has_temporary_status = \strpos((string) $status_code, '4') === 0;
+    $has_temporary_code = $has_diagnostic_code && \preg_match('/' . $position . '(?:' . $code . ')|' . $code_pair . '/', $diag_code);
+    $is_temporary = $has_temporary_status || $has_temporary_code;
+
+    // dead address: unknown user or domain, wrong or moved address, disabled mailbox and "banned recipient" (Microsoft)
+    $dead_code = '#?5\.(?:1\.(?:1|2|3|6|10)|2\.1|7\.505)(?!\.?\d)';
+    $code = '(?:[45]\d\d[\s-]+)?' . $dead_code;
+    $code_pair = '(?<![\d.])5\d\d[\s-]+' . $dead_code;
+    $has_dead_status = \preg_match('/^' . $dead_code . '/', (string) $status_code) === 1;
+    $has_dead_code = $has_diagnostic_code && \preg_match('/' . $position . $code . '|' . $code_pair . '/', $diag_code);
+
+    // some rules below match texts that say nothing about the recipient, e.g. "Access denied", so they need one of these codes
+    $has_clear_code = $is_temporary || $has_dead_status || $has_dead_code;
+
     // ======= rules ======
 
     if (empty($result['email'])) {
@@ -938,7 +962,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample 3:
          *   Diagnostic-Code: SMTP; 550 relaying to <xxxxx@yourdomain.com> prohibited by administrator
          */
-                elseif (\preg_match('/Relay.*(?:denied|prohibited|prohibited the mail that you sent)/is', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/Relay.*(?:denied|prohibited|prohibited the mail that you sent)/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0108';
                 } /* rule: unknown
@@ -1053,7 +1077,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: smtp; 5.x.0 - Message bounced by administrator  (delivery attempts: 0)
          */
-                elseif (\preg_match('/bounce.*administrator/is', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/bounce.*administrator/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0151';
                 } /* rule: unknown
@@ -1104,7 +1128,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: SMTP; 550 5.7.1 Access-Denied-XM.SSR-001
          */
-                elseif (\preg_match('/Access.*Denied/is', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/Access.*Denied/is', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0189';
                 } /* rule: unknown
@@ -1132,7 +1156,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: SMTP; 550 Unable to relay for xxxxx@yourdomain.com
          */
-                elseif (\preg_match('/Unable to relay/i', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/Unable to relay/i', $diag_code)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0203';
                 } /* rule: unknown
@@ -1213,7 +1237,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: SMTP; 553 VS10-RT Possible forgery or deactivated due to abuse (#5.1.1) 111.111.111.211
          */
-                elseif (\preg_match('/(?:forgery|abuse)/i', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/(?:forgery|abuse)/i', $diag_code)) {
                     $result['rule_cat'] = 'inactive';
                     $result['rule_no'] = '0196';
                 } /* rule: inactive
@@ -1241,35 +1265,35 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: SMTP; 501 xxxxx@yourdomain.com Sender email is not in my domain
          */
-                elseif (\preg_match('/sender.*not/is', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/sender.*not/is', $diag_code)) {
                     $result['rule_cat'] = 'user_reject';
                     $result['rule_no'] = '0206';
                 } /* rule: command_reject
          * sample:
          *   Diagnostic-Code: SMTP; 554 Message refused
          */
-                elseif (\preg_match('/Message refused/i', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/Message refused/i', $diag_code)) {
                     $result['rule_cat'] = 'command_reject';
                     $result['rule_no'] = '0175';
                 } /* rule: command_reject
          * sample:
          *   Diagnostic-Code: SMTP; 550 5.0.0 <xxxxx@yourdomain.com>... No permit
          */
-                elseif (\preg_match('/No permit/i', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/No permit/i', $diag_code)) {
                     $result['rule_cat'] = 'command_reject';
                     $result['rule_no'] = '0190';
                 } /* rule: command_reject
          * sample:
          *   Diagnostic-Code: SMTP; 553 sorry, that domain isn't in my list of allowed rcpthosts (#5.5.3 - chkuser)
          */
-                elseif (\preg_match("/domain isn't in.*allowed rcpthost|prohibited the mail that you sent|possono ricevere posta solo|non rispetta le norme definite|viola i criteri|recapitare il messaggio per regolamenti/is", $diag_code)) {
+                elseif ($has_clear_code && \preg_match("/domain isn't in.*allowed rcpthost|prohibited the mail that you sent|possono ricevere posta solo|non rispetta le norme definite|viola i criteri|recapitare il messaggio per regolamenti/is", $diag_code)) {
                     $result['rule_cat'] = 'command_reject';
                     $result['rule_no'] = '0191';
                 } /* rule: command_reject
          * sample:
          *   Diagnostic-Code: SMTP; 553 AUTH FAILED - xxxxx@yourdomain.com
          */
-                elseif (\preg_match('/AUTH FAILED/i', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/AUTH FAILED/i', $diag_code)) {
                     $result['rule_cat'] = 'command_reject';
                     $result['rule_no'] = '0197';
                 } /* rule: command_reject
@@ -1278,42 +1302,42 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample 2:
          *   Diagnostic-Code: SMTP; 530 5.7.1 Relaying not allowed: xxxxx@yourdomain.com
          */
-                elseif (\preg_match('/relay.*not.*(?:permit|allow)/is', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/relay.*not.*(?:permit|allow)/is', $diag_code)) {
                     $result['rule_cat'] = 'command_reject';
                     $result['rule_no'] = '0241';
                 } /* rule: command_reject
          * sample:
          *   Diagnostic-Code: SMTP; 550 not local host domain.com, not a gateway
          */
-                elseif (\preg_match('/not local host/i', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/not local host/i', $diag_code)) {
                     $result['rule_cat'] = 'command_reject';
                     $result['rule_no'] = '0204';
                 } /* rule: command_reject
          * sample:
          *   Diagnostic-Code: SMTP; 500 Unauthorized relay msg rejected
          */
-                elseif (\preg_match('/Unauthorized relay/i', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/Unauthorized relay/i', $diag_code)) {
                     $result['rule_cat'] = 'command_reject';
                     $result['rule_no'] = '0215';
                 } /* rule: command_reject
          * sample:
          *   Diagnostic-Code: SMTP; 554 Transaction failed
          */
-                elseif (\preg_match('/Transaction.*fail/is', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/Transaction.*fail/is', $diag_code)) {
                     $result['rule_cat'] = 'command_reject';
                     $result['rule_no'] = '0221';
                 } /* rule: command_reject
          * sample:
          *   Diagnostic-Code: smtp;554 5.5.2 Invalid data in message
          */
-                elseif (\preg_match('/Invalid data/i', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/Invalid data/i', $diag_code)) {
                     $result['rule_cat'] = 'command_reject';
                     $result['rule_no'] = '0223';
                 } /* rule: command_reject
          * sample:
          *   Diagnostic-Code: SMTP; 550 Local user only or Authentication mechanism
          */
-                elseif (\preg_match('/Local user only/i', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/Local user only/i', $diag_code)) {
                     $result['rule_cat'] = 'command_reject';
                     $result['rule_no'] = '0224';
                 } /* rule: command_reject
@@ -1323,7 +1347,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          *   server in the last 30 minutes or do not have SMTP Authentication turned on
          *   in your email client.
          */
-                elseif (\preg_match('/not.*permit.*to/is', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/not.*permit.*to/is', $diag_code)) {
                     $result['rule_cat'] = 'command_reject';
                     $result['rule_no'] = '0225';
                 } /* rule: content_reject
@@ -1373,7 +1397,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          *   Diagnostic-Code: X-Postfix; delivery temporarily suspended: connect to
          *   111.111.11.112[111.111.11.112]: No route to host
          */
-                elseif (\preg_match('/No route to host/i', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/No route to host/i', $diag_code)) {
                     $result['rule_cat'] = 'dns_unknown';
                     $result['rule_no'] = '0188';
                 } /* rule: dns_unknown
@@ -1395,7 +1419,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   Diagnostic-Code: X-Postfix; mail for mta.example.com loops back to myself
          */
-                elseif (\preg_match('/loops back to myself/i', $diag_code)) {
+                elseif ($has_clear_code && \preg_match('/loops back to myself/i', $diag_code)) {
                     $result['rule_cat'] = 'dns_loop';
                     $result['rule_no'] = '0245';
                 } /* rule: defer
@@ -1569,7 +1593,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          *   ----- Transcript of session follows -----
          *   xxxxx@yourdomain.com... Deferred: No such file or directory
          */
-                elseif (\preg_match('/Deferred.*No such.*(?:file|directory)/i', $dsn_msg)) {
+                elseif ($has_clear_code && \preg_match('/Deferred.*No such.*(?:file|directory)/i', $dsn_msg)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0141';
                 } /* rule: unknown
@@ -1674,7 +1698,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          *   ----- Transcript of session follows -----
          *   xxxxx@yourdomain.com... Deferred: mail.domain.com.: No route to host
          */
-                elseif (\preg_match('/Deferred.*No route to host/i', $dsn_msg)) {
+                elseif ($has_clear_code && \preg_match('/Deferred.*No route to host/i', $dsn_msg)) {
                     $result['rule_cat'] = 'dns_unknown';
                     $result['rule_no'] = '0240';
                 } /* rule: dns_unknown
@@ -1692,7 +1716,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          *   Message could not be delivered for 5 days
          *   Message will be deleted from queue
          */
-                elseif (\preg_match('/Name server timeout/i', $dsn_msg)) {
+                elseif ($has_clear_code && \preg_match('/Name server timeout/i', $dsn_msg)) {
                     $result['rule_cat'] = 'dns_unknown';
                     $result['rule_no'] = '0118';
                 } /* rule: dns_unknown
@@ -1702,7 +1726,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          *   Message could not be delivered for 5 days
          *   Message will be deleted from queue
          */
-                elseif (\preg_match('/Deferred.*Connection.*tim(?:e|ed).*out/i', $dsn_msg)) {
+                elseif ($has_clear_code && \preg_match('/Deferred.*Connection.*tim(?:e|ed).*out/i', $dsn_msg)) {
                     $result['rule_cat'] = 'dns_unknown';
                     $result['rule_no'] = '0119';
                 }
@@ -1715,7 +1739,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          *   ----- Transcript of session follows -----
          *   xxxxx@yourdomain.com... Deferred: Name server: domain.com.: host name lookup failure
          */
-                elseif (\preg_match('/Deferred.*host name lookup failure|Temporary\s+lookup\s+failure/i', $dsn_msg)) {
+                elseif ($has_clear_code && \preg_match('/Deferred.*host name lookup failure|Temporary\s+lookup\s+failure/i', $dsn_msg)) {
                     $result['rule_cat'] = 'dns_unknown';
                     $result['rule_no'] = '0121';
                 } /* rule: dns_loop
@@ -1724,7 +1748,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          *   554 5.0.0 MX list for znet.ws. points back to mail01.domain.com
          *   554 5.3.5 Local configuration error
          */
-                elseif (\preg_match('/MX list.*point.*back/i', $dsn_msg)) {
+                elseif ($has_clear_code && \preg_match('/MX list.*point.*back/i', $dsn_msg)) {
                     $result['rule_cat'] = 'dns_loop';
                     $result['rule_no'] = '0199';
                 } /* rule: internal_error
@@ -1749,7 +1773,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          *   Delivery to the following recipients failed.
          *   xxxxx@yourdomain.com
          */
-                elseif (\preg_match("/Delivery to the following recipients failed.*\n.*\n.*|Message\s+delivery\s+failed" . \preg_quote($result['email'], '/') . '/i', $dsn_msg)) {
+                elseif ($has_clear_code && \preg_match("/Delivery to the following recipients failed.*\n.*\n.*|Message\s+delivery\s+failed" . \preg_quote($result['email'], '/') . '/i', $dsn_msg)) {
                     $result['rule_cat'] = 'other';
                     $result['rule_no'] = '0176';
                 }
@@ -1773,7 +1797,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
          * sample:
          *   554 5.0.0 Service unavailable
          */
-                elseif (\preg_match('/Service unavailable/i', $dsn_msg)) {
+                elseif ($has_clear_code && \preg_match('/Service unavailable/i', $dsn_msg)) {
                     $result['rule_cat'] = 'unknown';
                     $result['rule_no'] = '0214';
                 }
@@ -1810,20 +1834,9 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
         $result['remove'] = $rule_categories[$result['rule_cat']]['remove'];
     }
 
-    // rule: defer, a temporary code of the recipient (4xx or 4.x.x) is no evidence that the recipient is dead,
-    // also if there is a permanent code. The codes in "$dsn_msg" can belong to another recipient.
+    // rule: defer, a temporary code is no evidence that the recipient is dead, also if there is a permanent code
     if ($result['remove'] === 1) {
-        $enhanced_code = '#?4\.\d{1,3}\.\d{1,3}(?!\.?\d)';
-        // at the start, after "said: " or in "(#4.4.1)", but not "ticket 450" or "server 4.5.6"
-        $position = '(?:^(?:\s*[\w-]+\s*;)?\s*|:\s+|\()';
-        $code = '4\d\d(?=[\s:-]|$)|(?:[45]\d\d[\s-]+)?' . $enhanced_code;
-        $code_pair = '(?<![\d.])4\d\d[\s-]+' . $enhanced_code;
-
-        $has_diagnostic_code = $diag_code !== $dsn_msg;
-        $has_temporary_status = \strpos((string) $status_code, '4') === 0;
-        $has_temporary_code = $has_diagnostic_code && \preg_match('/' . $position . '(?:' . $code . ')|' . $code_pair . '/', $diag_code);
-
-        if ($has_temporary_status || $has_temporary_code) {
+        if ($is_temporary) {
             $result['rule_cat'] = 'defer';
             $result['rule_no'] = '0263';
             $result['bounce_type'] = $rule_categories['defer']['bounce_type'];
