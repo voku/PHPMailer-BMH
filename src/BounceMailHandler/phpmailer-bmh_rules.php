@@ -487,7 +487,7 @@ function bmhBodyRules($body, /** @noinspection PhpUnusedParameterInspection */ $
     elseif (\preg_match("/550 5\.1\.1.*Recipient address rejected/is", $body, $match)) {
         $result['rule_cat'] = 'unknown';
         $result['rule_no'] = '0046';
-    } /* rule: antispam, the sender was rejected, not the recipient (same texts as the DSN rules 0259 and 0260)
+    } /* rule: antispam, the sender was rejected, not the recipient (texts of the DSN rules 0259 and 0260, and some that no broad DSN rule matches)
    * sample:
    *   <xxxxx@yourdomain.com>: host mail-host[111.111.111.111] said: 550-5.7.26 Your email has
    *   been blocked because the sender is unauthenticated. (in reply to end of DATA command)
@@ -495,10 +495,11 @@ function bmhBodyRules($body, /** @noinspection PhpUnusedParameterInspection */ $
     elseif (
         \preg_match('/550.*in reply to (?:end of DATA|RCPT TO) command/is', $body)
         &&
+        // Gmail repeats the code in each line ("does not have a 550-5.7.25 PTR record"), so it can be between the words
         // only the first quoted answer (its end can be wrapped), the mail can contain more than one recipient
         \preg_match('/550.*?in\s+reply\s+to/is', $body, $match)
         &&
-        \preg_match('/sender\s+address\s+rejected|domain\s+of\s+sender\s+address|sender\s+is\s+unauthenticated|low\s+reputation\s+of\s+the\s+sending|client\s+host\s+rejected:\s+access\s+denied|SPF\s+fail\s+-\s+not\s+authorized|openspf\.(?:org|net)\/Why|is\s+not\s+allowed\s+to\s+send\s+mail\s+from|access\s+from\s+ip\s+address\s+\S+\s+blocked|DNSRBL:\s+Blocked|(?<![\d.])5\.(?:1\.8|7\.(?:50[1-36-9]|51[1-5]|[67]\d\d))(?!\.?\d).{0,80}access\s+denied|relay\s+access\s+denied|relaying\s+denied|unable\s+to\s+relay|relay\s+not\s+permitted/is', $match[0])
+        \preg_match('/sender\s+address\s+rejected|domain\s+of\s+sender\s+address|sender\s+is\s+unauthenticated|(?<![\d.])5\.7\.2[56](?!\.?\d)|recipient\s+address\s+rejected:\s+rejected\s+by\s+SPF|low.{1,20}reputation.{1,20}of.{1,20}the.{1,20}sending|client\s+host\s+rejected:\s+access\s+denied|SPF\s+fail\s+-\s+not\s+authorized|openspf\.(?:org|net)\/Why|is\s+not\s+allowed\s+to\s+send\s+mail\s+from|access\s+from\s+ip\s+address\s+\S+\s+blocked|DNSRBL:\s+Blocked|(?<![\d.])5\.(?:1\.8|7\.(?:50[1-36-9]|51[0-5]|[67]\d\d))(?!\.?\d).{0,80}access\s+denied|relay\s+access\s+denied|relaying\s+denied|unable\s+to\s+relay|relay\s+not\s+permitted|unauthenticated.{1,20}email.{1,20}from|not.{1,20}have.{1,20}a.{1,20}PTR|client\s+host\s+\[[^\]]*\]\s+blocked|block\s+list\s+\(S3\d{3}\)|client\s+blocked\s+from\s+sending|SPF\s+check\s+failed|sender\s+verify\s+failed/is', $match[0])
     ) {
         $result['rule_cat'] = 'antispam';
         $result['rule_no'] = '0258';
@@ -763,9 +764,11 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
                  * sample 4:
                  *   Diagnostic-Code: smtp; 521-111.111.111.111 blocked by sbc:blacklist.domain.com. 521 DNSRBL: Blocked for abuse.
                  *
+                 * Gmail repeats the code in each line, so it can be between the words.
+                 *
                  * "5.7.504 Recipient address rejected: Access denied" and "5.7.505 Access denied, banned recipient" are about the recipient
                  */
-                elseif (\preg_match('/sender\s+address\s+rejected|domain\s+of\s+sender\s+address|sender\s+is\s+unauthenticated|low\s+reputation\s+of\s+the\s+sending|client\s+host\s+rejected:\s+access\s+denied|SPF\s+fail\s+-\s+not\s+authorized|openspf\.(?:org|net)\/Why|is\s+not\s+allowed\s+to\s+send\s+mail\s+from|access\s+from\s+ip\s+address\s+\S+\s+blocked|DNSRBL:\s+Blocked|(?<![\d.])5\.(?:1\.8|7\.(?:50[1-36-9]|51[1-5]|[67]\d\d))(?!\.?\d).{0,80}access\s+denied/is', $diag_code)) {
+                elseif (\preg_match('/sender\s+address\s+rejected|domain\s+of\s+sender\s+address|sender\s+is\s+unauthenticated|(?<![\d.])5\.7\.26(?!\.?\d).{0,150}(?:(?:email|user).{0,150}blocked|sender.{1,40}unauthenticated.{0,600}not)|email.{0,500}DmarcRejection|recipient\s+address\s+rejected:\s+rejected\s+by\s+SPF|low\s+reputation\s+of\s+the\s+sending|low.{1,20}reputation.{1,20}of.{1,20}the.{1,20}sending.{0,150}user.{0,150}blocked|client\s+host\s+rejected:\s+access\s+denied|SPF\s+fail\s+-\s+not\s+authorized|openspf\.(?:org|net)\/Why|is\s+not\s+allowed\s+to\s+send\s+mail\s+from|access\s+from\s+ip\s+address\s+\S+\s+blocked|DNSRBL:\s+Blocked|(?<![\d.])5\.(?:1\.8|7\.(?:50[1-36-9]|51[0-5]|[67]\d\d))(?!\.?\d).{0,80}access\s+denied/is', $diag_code)) {
                     $result['rule_cat'] = 'antispam';
                     $result['rule_no'] = '0259';
                 } /* rule: antispam, the sender is not allowed to relay
@@ -777,11 +780,13 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
                 elseif (\preg_match('/relay\s+access\s+denied|relaying\s+denied|unable\s+to\s+relay|relay\s+not\s+permitted/i', $diag_code)) {
                     $result['rule_cat'] = 'antispam';
                     $result['rule_no'] = '0260';
-                } /* rule: defer, greylisting
-                 * sample:
+                } /* rule: defer, greylisting or the address could not be checked yet ("undeliverable address" is a dead recipient)
+                 * sample 1:
                  *   Diagnostic-Code: smtp; 450 4.2.0 <xxxxx@yourdomain.com>: Recipient address rejected: Greylisted
+                 * sample 2:
+                 *   Diagnostic-Code: smtp; 450 4.1.1 <xxxxx@yourdomain.com>: Recipient address rejected: unverified address: Address verification in progress
                  */
-                elseif (\preg_match('/recipient\s+address\s+rejected:\s+greylist/i', $diag_code)) {
+                elseif (\preg_match('/recipient\s+address\s+rejected:\s+(?:greylist|unverified\s+address|[^:]{0,80}\(greylisted\))/i', $diag_code)) {
                     $result['rule_cat'] = 'defer';
                     $result['rule_no'] = '0261';
                 } /* rule: unknown
