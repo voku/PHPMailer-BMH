@@ -1647,12 +1647,19 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
                 foreach (["\r\n    ", ' 550-', "\r\n 550-5.7.1 "] as $space) {
                     $wrapped = \implode(' ', \array_slice($words, 0, $i)) . $space . \implode(' ', \array_slice($words, $i));
 
-                    static::assertSame('antispam', $this->dsnRules($wrapped)['rule_cat'], $wrapped);
+                    $this->assertRule('0262', 'antispam', 0, $this->dsnRules($wrapped), $wrapped);
                 }
             }
 
             // conflicting diagnostics: the recipient is dead
-            foreach (['550 5.1.1 rejected', 'User unknown', 'No such user', 'Invalid recipient', '<jane@example.net> does not exist', 'account inactive', 'mailbox suspended', 'mailbox not found', 'mailbox unavailable', 'mailbox disabled', 'account locked', 'The mailbox is blocked', 'User jane.doe is blocked', 'Account is closed and has been blocked', 'account for jane@example.net is blocked', 'Mailbox <' . \str_repeat('jane', 20) . '@example.net> unavailable'] as $dead) {
+            foreach ([
+                '550 5.1.1 rejected', 'User unknown', 'No such user', 'Invalid recipient', '<jane@example.net> does not exist', 'account inactive', 'mailbox suspended', 'mailbox not found', 'mailbox unavailable', 'mailbox disabled', 'account locked', 'The mailbox is blocked', 'User jane.doe is blocked', 'Account is closed and has been blocked', 'account for jane@example.net is blocked', 'Mailbox <' . \str_repeat('jane', 20) . '@example.net> unavailable',
+                'Invalid user', 'Invalid account', 'Invalid mailbox', 'Invalid address', 'No such account', 'No such mailbox', 'No such address', 'No such recipient',
+                'Unknown user', 'Unknown recipient', 'Unknown address', 'Recipient unknown', 'Address unknown',
+                'Account expired', 'User disabled', 'Account closed due to inactivity', 'Mailbox deactivated', 'deactivated mailbox', 'Account discontinued',
+                'Invalid recipients', 'No such users', 'Localuser unknown',
+                'User not found', 'Recipient not found', 'Account not found', 'Address not found', 'Recipient no longer exists', 'Address no longer exists', 'No mailbox here by that name', 'not a valid mailbox', 'Not our customer',
+            ] as $dead) {
                 foreach ([$dead . '. ' . $text, $text . '. ' . $dead] as $conflict) {
                     $result = $this->dsnRules($conflict);
 
@@ -1717,7 +1724,24 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
                 }
             }
 
-            $this->assertRule('0262', 'antispam', 0, \bmhDSNRules('', \sprintf($block, '"jane doe"@example.net') . $sender), $text);
+            foreach (['"jane doe"@example.net', 'JANE@example.net', '<jane@example.net>', 'jane@example.net (Jane)', '(Jane) jane@example.net'] as $address) {
+                $this->assertRule('0262', 'antispam', 0, \bmhDSNRules('', \sprintf($block, $address) . $sender), $address . $text);
+            }
+
+            $folded = \str_replace('Final-Recipient: ', "Final-Recipient:\r\n ", $jane);
+            $this->assertRule('0262', 'antispam', 0, \bmhDSNRules('', $folded . $sender), $folded . $text);
+
+            // the code belongs to a similar address, the returned address is in the next block
+            $similar = \sprintf($block, 'notjane@example.net') . $sender . "\r\nOriginal-Recipient: rfc822; jane@example.net" . $jane . $dead;
+            $result = \bmhDSNRules('', $mta . $similar);
+
+            static::assertSame('jane@example.net', $result['email'], $text);
+            static::assertSame([$ruleNo, 1], [$result['rule_no'], $result['remove']], $text);
+
+            // two codes for one recipient
+            $result = \bmhDSNRules('', $mta . $jane . $sender . $dead);
+
+            static::assertSame([$ruleNo, 1], [$result['rule_no'], $result['remove']], $text);
         }
     }
 
@@ -1725,6 +1749,8 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
     {
         foreach ([
             '550 5.7.1 Your email has been blocked because of its content' => ['0228', 'inactive', 1],
+            '550 5.7.1 Your IP address has been blocked because reverse DNS was not found' => ['0262', 'antispam', 0],
+            '550 5.7.1 Recipient address rejected: blocked using zen.spamhaus.org, PTR not found' => ['0262', 'antispam', 0],
             '550 5.7.1 Your domain has been blocked by user' => ['0000', 'unrecognized', 0],
             '550 5.2.1 The account is closed and has been blocked' => ['0228', 'inactive', 1],
             '550 <jane@example.net>: mailbox is blocked' => ['0228', 'inactive', 1],
