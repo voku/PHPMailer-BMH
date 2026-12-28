@@ -1469,6 +1469,30 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
     }
 
     /**
+     * @see https://github.com/voku/PHPMailer-BMH/issues/23
+     */
+    public function testDsnFolderFull()
+    {
+        $dsnReport = "Final-Recipient: rfc822; user@example.com\r\n"
+            . "Action: failed\r\n"
+            . "Status: 5.2.5\r\n"
+            . "Diagnostic-Code:550 5.2.5 %s\r\n";
+
+        $result = \bmhDSNRules('Delivery failed.', \sprintf($dsnReport, 'Folder full'));
+
+        static::assertSame('0257', $result['rule_no']);
+        static::assertSame('full', $result['rule_cat']);
+        static::assertSame('soft', $result['bounce_type']);
+        static::assertSame(0, $result['remove']);
+        static::assertSame('user@example.com', $result['email']);
+
+        // "full" as part of another word says nothing about the size of the folder
+        $result = \bmhDSNRules('Delivery failed.', \sprintf($dsnReport, 'Folder fully synchronized'));
+
+        static::assertSame('unrecognized', $result['rule_cat']);
+    }
+
+    /**
      * @param $localMailboxPath
      *
      * @throws \Exception

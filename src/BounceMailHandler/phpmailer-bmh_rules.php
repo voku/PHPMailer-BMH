@@ -27,7 +27,7 @@
 '---------------------------------------------------------------------------'
 
 /**
- * next rule number (BODY): 0257 <br />
+ * next rule number (BODY): 0258 <br />
  * default category:        unrecognized: <br />
  * default rule no.:        0000 <br />
  */
@@ -664,6 +664,13 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
                 elseif (\preg_match('/(?:alias|account|recipient|address|email|mailbox|user).*full/is', $diag_code)) {
                     $result['rule_cat'] = 'full';
                     $result['rule_no'] = '0145';
+                } /* rule: full
+         * sample:
+         *   Diagnostic-Code:550 5.2.5 Folder full
+         */
+                elseif (\preg_match('/folder\s+(?:is\s+)?full\b/i', $diag_code)) {
+                    $result['rule_cat'] = 'full';
+                    $result['rule_no'] = '0257';
                 } /* rule: full
          * sample:
          *   Diagnostic-Code: SMTP; 452 Insufficient system storage
