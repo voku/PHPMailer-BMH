@@ -27,7 +27,7 @@
 '---------------------------------------------------------------------------'
 
 /**
- * next rule number (BODY): 0264 <br />
+ * next rule number (BODY): 0265 <br />
  * default category:        unrecognized: <br />
  * default rule no.:        0000 <br />
  */
@@ -674,6 +674,13 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
     $has_dead_status = \preg_match('/^' . $dead_code . '/', (string) $status_code) === 1;
     $has_dead_code = $has_diagnostic_code && \preg_match('/' . $position . $code . '|' . $code_pair . '/', $diag_code);
 
+    // address of the sender: wrong or not found
+    $sender_code = '#?5\.1\.[78](?!\.?\d)';
+    $code = '(?:[45]\d\d[\s-]+)?' . $sender_code;
+    $code_pair = '(?<![\d.])5\d\d[\s-]+' . $sender_code;
+    $has_sender_status = \preg_match('/^' . $sender_code . '/', (string) $status_code) === 1;
+    $has_sender_code = $has_diagnostic_code && \preg_match('/' . $position . $code . '|' . $code_pair . '/', $diag_code);
+
     // some rules below match texts that say nothing about the recipient, e.g. "Access denied", so they need one of these codes
     $has_clear_code = $is_temporary || $has_dead_status || $has_dead_code;
 
@@ -711,6 +718,9 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
                     // the text can be wrapped and the code can be repeated in each line
                     '/\s+(?:[45]\d\d[ -](?:[45]\.\d+\.\d+\s+)?)?/' => ' ',
                     '/[\s<>()\[\]"\':]+/' => ' ',
+                    // "Sender mailbox unavailable" and "sender's email address unknown" say nothing about the recipient,
+                    // but "returned to sender: user unknown" does
+                    '/(?<!\bto )(?<!\bto the )\bsender(?:s| s)?(?: (?:e-?mail|mail-?box|account|user|address)(?:e?s)?(?![\w-]))++/i' => 'sender',
                 ];
 
                 // not a part of a word like "non-user", but "550-User"
@@ -1888,6 +1898,14 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
             $result['bounce_type'] = $rule_categories['defer']['bounce_type'];
             $result['remove'] = $rule_categories['defer']['remove'];
         }
+    }
+
+    // rule: antispam, the code says that the address of the sender is wrong, also if there is a code or a text about the recipient
+    if ($result['remove'] === 1 && ($has_sender_status || $has_sender_code)) {
+        $result['rule_cat'] = 'antispam';
+        $result['rule_no'] = '0264';
+        $result['bounce_type'] = $rule_categories['antispam']['bounce_type'];
+        $result['remove'] = $rule_categories['antispam']['remove'];
     }
 
     return $result;

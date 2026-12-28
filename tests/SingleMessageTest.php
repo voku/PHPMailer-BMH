@@ -2103,6 +2103,70 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
         static::assertSame(1, $this->dsnReport('5.1.3', '', $message)['remove']);
     }
 
+    public function testProblemsWithTheSenderAddressNeverRemove()
+    {
+        // [Status, Diagnostic-Code, rule_no]
+        foreach ([
+            ['5.1.7', 'smtp; 501 5.1.7 Invalid address', '0264'],
+            ['5.0.0', 'smtp; 501 5.1.7 Invalid address', '0264'],
+            ['5.1.7', 'smtp; 501 Invalid address', '0264'],
+            ['5.1.7', 'smtp; 550 5.1.7 Sender mailbox unavailable', '0000'],
+            ['5.1.8', 'smtp; 550-5.1.8 Mailbox unavailable', '0264'],
+            ['5.0.0', 'smtp; host mx.example.net[192.0.2.3] said: 550 5.1.8 User unknown', '0264'],
+            ['5.0.0', 'smtp; 550 User unknown (#5.1.8)', '0264'],
+            ['5.1.7', 'smtp; 550 5.1.7 Access denied', '0000'],
+            // contradictory codes
+            ['5.1.1', 'smtp; 550 5.1.7 User unknown', '0264'],
+            ['5.1.8', 'smtp; 550 5.1.1 User unknown', '0264'],
+            // without a code
+            ['5.0.0', 'smtp; 550 Sender mailbox unavailable', '0000'],
+            ['5.0.0', 'smtp; 550 Sender account disabled', '0000'],
+            ['5.0.0', 'smtp; 550 Sender user unknown', '0000'],
+            ['5.0.0', "smtp; 550 The sender's email address does not exist", '0000'],
+            ['5.0.0', 'smtp; 550 Sender mailbox address unknown', '0000'],
+            ['5.0.0', 'smtp; 550 Sender <news@example.com> mailbox not found', '0000'],
+            ['5.0.0', 'smtp; 550 Senders mailbox unavailable', '0000'],
+            ['5.0.0', 'smtp; 550 Sender accounts disabled', '0000'],
+            // a temporary code
+            ['4.0.0', 'smtp; 550 5.1.7 User unknown', '0263'],
+        ] as $report) {
+            $result = $this->dsnReport($report[0], $report[1], '');
+
+            static::assertSame([$report[2], 0], [$result['rule_no'], $result['remove']], \implode(' | ', $report));
+        }
+
+        static::assertSame('blocked', $this->dsnReport('5.1.7', 'smtp; 501 5.1.7 Invalid address', '')['bounce_type']);
+
+        // other codes and other words after "sender"
+        foreach ([
+            '550 5.1.1 User unknown' => '0125',
+            '550 5.1.70 User unknown' => '0125',
+            '550 User unknown, ticket 5.1.8' => '0125',
+            '550 User unknown at 5.1.7.1' => '0125',
+            '550 sender ok, user unknown' => '0125',
+            '550 sender ok but mailbox unavailable' => '0122',
+            '550 Message returned to sender: user unknown' => '0125',
+            '550 Returned to sender (user unknown)' => '0125',
+        ] as $text => $ruleNo) {
+            $this->assertRule($ruleNo, 'unknown', 1, $this->dsnRules($text), $text);
+        }
+
+        // without a Diagnostic-Code
+        $this->assertRule('0000', 'unrecognized', 0, $this->dsnReport('5.0.0', '', 'Sender mailbox unavailable'), 'sender');
+        $this->assertRule('0122', 'unknown', 1, $this->dsnReport('5.0.0', '', "This message was returned to the sender:\r\n\r\nMailbox unavailable: jane"), 'returned');
+        $this->assertRule('0114', 'unknown', 1, $this->dsnReport('5.0.0', '', "Returned to sender\r\n\r\nAccount disabled"), 'returned');
+        // the code in the message text can belong to another recipient
+        $this->assertRule('0125', 'unknown', 1, $this->dsnReport('5.0.0', '', '550 5.1.8 User unknown'), 'message text');
+
+        // only the code of the returned recipient counts
+        $jane = "Final-Recipient: rfc822; jane@example.net\nAction: failed\nStatus: %s\nDiagnostic-Code: smtp; 550 %s User unknown\n";
+        $other = \str_replace('jane@example.net', 'other@example.org', $jane);
+        $report = \sprintf($jane, '5.1.1', '5.1.1') . "\n" . \sprintf($other, '5.1.7', '5.1.7');
+        $this->assertRule('0125', 'unknown', 1, \bmhDSNRules('', $report), $report);
+        $report = \sprintf($jane, '5.1.7', '5.1.7') . "\n" . \sprintf($other, '5.1.1', '5.1.1');
+        $this->assertRule('0264', 'antispam', 0, \bmhDSNRules('', $report), $report);
+    }
+
     public function testNumbersAreNotTemporaryCodes()
     {
         foreach ([
