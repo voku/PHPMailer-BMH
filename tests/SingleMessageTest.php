@@ -1493,6 +1493,173 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
     }
 
     /**
+     * The recipient is fine if the server rejected the sender or only asked to try it again later.
+     */
+    public function testSenderProblemsDoNotRemoveTheRecipient()
+    {
+        // 'diagnostic text' => 'rule_no'
+        $senderRejected = [
+            // sender not authenticated or blocked
+            "550-5.7.26 Your email has been blocked because the sender is unauthenticated.\r\n 550-5.7.26 Gmail requires all senders to authenticate with either SPF or DKIM." => '0259',
+            "550-5.7.1 [192.0.2.1] Gmail has detected that this message is likely suspicious\r\n due to the very low reputation of the sending IP address. To best protect our\r\n users from spam, the message has been blocked." => '0259',
+            '550 5.1.8 Access denied, bad outbound sender' => '0259',
+            '550 5.7.501 Access denied, spam abuse detected' => '0259',
+            '550 5.7.506 Access Denied, Bad HELO' => '0259',
+            '550 5.7.507 Access denied, rejected by recipient' => '0259',
+            '550 5.7.509 Access denied, sending domain example.com does not pass DMARC verification and has a DMARC policy of reject.' => '0259',
+            '550 5.7.511 Access denied, banned sender[192.0.2.1].' => '0259',
+            "550 5.7.515 Access denied, sending domain example.com doesn't meet the required authentication level." => '0259',
+            '550 5.7.606 Access denied, banned sending IP [192.0.2.1].' => '0259',
+            '550 5.7.708 Service unavailable. Access denied, traffic not accepted from this IP.' => '0259',
+            '554 5.7.1 <unknown[192.0.2.1]>: Client host rejected: Access denied' => '0259',
+            // sender address refused
+            '450 4.1.8 <news@example.com>: Sender address rejected: Domain not found' => '0259',
+            '550 5.1.8 <news@example.com>: Sender address rejected: Domain not found' => '0259',
+            '553 5.7.1 <news@example.com>: Sender address rejected: not owned by user news' => '0259',
+            '553 5.7.1 <news@example.com>: Sender address rejected: not logged in' => '0259',
+            "554 5.7.1 <news@example.com>: Sender address\r\n rejected: Access denied" => '0259',
+            '550 5.1.0 <news@example.com>: Sender address rejected: User unknown in virtual mailbox table' => '0259',
+            '553 5.1.8 <news@example.com>... Domain of sender address news@example.com does not exist' => '0259',
+            '451 4.1.8 Domain of sender address news@example.com does not resolve' => '0259',
+            '550 5.7.23 <jane@example.net>: Recipient address rejected: Message rejected due to: SPF fail - not authorized. Please see http://www.openspf.net/Why?s=mfrom;id=news@example.com;ip=192.0.2.1;r=<UNKNOWN>' => '0259',
+            '550 5.7.1 <jane@example.net>: Recipient address rejected: Please see http://www.openspf.org/Why?id=news@example.com&ip=192.0.2.1' => '0259',
+            // relay denied
+            '554 5.7.1 <jane@example.net>: Relay access denied' => '0260',
+            "454 4.7.1 <jane@example.net>: Relay access\r\n denied" => '0260',
+            '550 5.7.64 TenantAttribution; Relay Access Denied' => '0260',
+            '550 5.7.1 <jane@example.net>... Relaying denied' => '0260',
+            '550 5.7.1 Unable to relay for jane@example.net' => '0260',
+            '550 relay not permitted' => '0260',
+        ];
+
+        foreach ($senderRejected as $text => $ruleNo) {
+            $this->assertRule($ruleNo, 'antispam', 0, $this->dsnRules($text), $text);
+
+            // without a delivery report, only the catch-all rules for "550 ..." are affected
+            $body = \bmhBodyRules($this->bounceBody($text), '');
+
+            if (\strpos($text, '550') !== 0) {
+                $this->assertRule('0000', 'unrecognized', 0, $body, $text);
+            } elseif (\strpos($text, 'low reputation') !== false) {
+                $this->assertRule('0250', 'antispam', 0, $body, $text);
+            } elseif (\strpos($text, 'User unknown') !== false) {
+                // an earlier rule than the catch-all rules, not changed
+                $this->assertRule('0236', 'unknown', 1, $body, $text);
+            } else {
+                $this->assertRule('0258', 'antispam', 0, $body, $text);
+                static::assertSame('jane@example.net', $body['email'], $text);
+            }
+        }
+
+        foreach ([
+            '450 4.2.0 <jane@example.net>: Recipient address rejected: Greylisted, see http://postgrey.schweikert.ch/help/example.net.html',
+            "451 4.7.1 <jane@example.net>: Recipient address rejected:\r\n Greylisting in effect, please come back later",
+        ] as $text) {
+            $this->assertRule('0261', 'defer', 0, $this->dsnRules($text), $text);
+            $this->assertRule('0000', 'unrecognized', 0, \bmhBodyRules($this->bounceBody($text), ''), $text);
+        }
+    }
+
+    public function testSenderProblemsInRealMails()
+    {
+        foreach ([
+            'node-baunsu/bounce_att.txt'                          => ['0259', 'blacklist.mailrelay.att.net'],
+            'PHP-Bounce-Handler/testfile.eml'                     => ['0259', 'Access from ip address'],
+            'mail-deliverystatus-bounceparser/junkemailfilter.msg' => ['0259', 'is not allowed to send mail'],
+            'mail-deliverystatus-bounceparser/relaying-denied.msg' => ['0260', 'Relaying denied'],
+            'mail-deliverystatus-bounceparser/postfix.msg'         => ['0260', 'Relay access denied'],
+            'mail-deliverystatus-bounceparser/postfix-orig.msg'    => ['0260', 'Relay access denied'],
+            'bouncehammer/17-messages.eml'                        => ['0260', 'Relaying denied. IP name lookup failed'],
+        ] as $file => $expected) {
+            $mail = \str_replace("\r\n", "\n", (string) \file_get_contents(__DIR__ . '/fixtures/' . $file));
+
+            \preg_match_all('/^(?:Original|Final)-Recipient:.*?(?=\n\n|\n--|\z)/ims', $mail, $reports);
+            $found = 0;
+
+            foreach ($reports[0] as $report) {
+                if (\strpos((string) \preg_replace('/\s+/', ' ', $report), $expected[1]) !== false) {
+                    ++$found;
+                    $this->assertRule($expected[0], 'antispam', 0, \bmhDSNRules('', $report), $file);
+                }
+            }
+
+            static::assertGreaterThan(0, $found, $file);
+        }
+    }
+
+    public function testDeadRecipientsAreStillRemoved()
+    {
+        // 'diagnostic text' => [rule_no and rule_cat of the report, rule_no and rule_cat of the body]
+        foreach ([
+            "550-5.1.1 The email account that you tried to reach does not exist. Learn more at\r\n https://support.google.com/mail/?p=NoSuchUser" => ['0205', 'unknown', '7770', 'unknown'],
+            '550-5.2.1 The email account that you tried to reach is disabled. Learn more at https://support.google.com/mail/?p=DisabledUser' => ['0114', 'unknown', '0048', 'unknown'],
+            '550 5.1.10 RESOLVER.ADR.RecipientNotFound; Recipient jane@example.net not found by SMTP address lookup' => ['0136', 'unknown', '0048', 'unknown'],
+            '550 5.4.1 Recipient address rejected: Access denied.' => ['0148', 'unknown', '0048', 'unknown'],
+            '550 5.7.504 [jane@example.net]: Recipient address rejected: Access denied' => ['0148', 'unknown', '0048', 'unknown'],
+            '550 5.7.505 Access denied, banned recipient' => ['0189', 'unknown', '0048', 'unknown'],
+            '550 5.1.1 <jane@example.net>: Recipient address rejected: User unknown in virtual mailbox table' => ['0128', 'unknown', '0236', 'unknown'],
+            '550 5.1.1 <jane@example.net>: Recipient address rejected: User unknown in local recipient table' => ['0128', 'unknown', '0236', 'unknown'],
+            '550 5.7.1 <jane@example.net>: Recipient address rejected: Access denied' => ['0148', 'unknown', '0048', 'unknown'],
+            '550 5.1.2 <jane@example.net>: Recipient address rejected: Domain not found' => ['0136', 'unknown', '0048', 'unknown'],
+            '550 Unrouteable address' => ['0208', 'dns_unknown', '0179', 'unknown'],
+            '550 <jane@example.net>: User status is locked.' => ['0228', 'inactive', '0048', 'unknown'],
+            '550 5.7.1 Access-Denied-XM.SSR-001' => ['0189', 'unknown', '0048', 'unknown'],
+        ] as $text => $expected) {
+            $this->assertRule($expected[0], $expected[1], 1, $this->dsnRules($text), $text);
+            $this->assertRule($expected[2], $expected[3], 1, \bmhBodyRules($this->bounceBody($text), ''), $text);
+        }
+
+        // neither the name nor the address of the reporting host says something about the sender
+        foreach (['relay.example.net[192.0.2.9]', 'mx.example.net[25.5.1.8]'] as $host) {
+            $text = 'host ' . $host . ' said: 550 5.4.1 Recipient address rejected: Access denied';
+            $result = $this->dsnRules($text);
+
+            static::assertSame('unknown', $result['rule_cat'], $text);
+            static::assertSame(1, $result['remove'], $text);
+        }
+
+        $text = '550 5.4.1 Recipient address rejected: Access denied';
+        $this->assertRule('0048', 'unknown', 1, \bmhBodyRules($this->bounceBody($text, 'relay.example.net'), ''), $text);
+
+        // the result belongs to the first recipient, the second one was rejected because of the sender
+        $body = $this->bounceBody($text)
+            . \str_replace('jane@', 'other@', $this->bounceBody('550 5.7.509 Access denied, sending domain example.com does not pass DMARC verification.'));
+
+        foreach ([' ', "\r\n    "] as $space) {
+            // the line can be wrapped at each position
+            foreach (['in reply', 'reply to', 'to RCPT', 'RCPT TO', 'TO command'] as $words) {
+                $wrapped = (string) \preg_replace('/' . $words . '/', \str_replace(' ', $space, $words), $body, 1);
+                $result = \bmhBodyRules($wrapped, '');
+
+                $this->assertRule('0048', 'unknown', 1, $result, $wrapped);
+                static::assertSame('jane@example.net', $result['email'], $wrapped);
+            }
+        }
+    }
+
+    private function dsnRules(string $diagnosticCode): array
+    {
+        return \bmhDSNRules(
+            'Delivery failed.',
+            "Final-Recipient: rfc822; jane@example.net\r\n"
+            . "Action: failed\r\n"
+            . "Status: 5.0.0\r\n"
+            . 'Diagnostic-Code: smtp; ' . $diagnosticCode . "\r\n"
+        );
+    }
+
+    private function bounceBody(string $answer, string $host = 'mx.example.net'): string
+    {
+        return "Your message could not be delivered.\r\n\r\n"
+            . '<jane@example.net>: host ' . $host . '[192.0.2.9] said: ' . $answer . " (in reply to RCPT TO command)\r\n";
+    }
+
+    private function assertRule(string $ruleNo, string $ruleCat, int $remove, array $result, string $message)
+    {
+        static::assertSame([$ruleNo, $ruleCat, $remove], [$result['rule_no'], $result['rule_cat'], $result['remove']], $message);
+    }
+
+    /**
      * @param $localMailboxPath
      *
      * @throws \Exception
