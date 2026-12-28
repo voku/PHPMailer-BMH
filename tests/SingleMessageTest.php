@@ -2387,6 +2387,8 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             // contradictory codes
             ['5.1.1', 'smtp; 550 5.1.1 5.7.1 no', '0269', 0],
             ['5.0.0', 'smtp; 550 5.1.1 no, 550 5.4.1 no', '0000', 0],
+            ['5.0.0', "smtp; 550 5.1.2 No such domain\r\n 552 5.2.2 no", '0267', 0],
+            ['5.0.0', 'smtp; 550 5.1.1 ' . \str_repeat('x', 500000) . ' 192.0.2.1', '0000', 0],
             // a mailbox that gets too many mails
             ['5.2.1', 'smtp; 550-5.2.1 The user you are trying to contact is receiving mail at a rate that', '0000', 0],
             // about the server of the sender
@@ -2475,6 +2477,8 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             ["<joe@example.org>: 550 5.1.1 no\n<jane@example.net>: 450 4.1.1 user unknown", 'joe@example.org', '0265', 1],
             ["  joe@example.org\n    SMTP error from remote mail server after RCPT TO:<joe@example.org>:\n    host mx [192.0.2.7]: 452 4.2.2 Mailbox full\n  jane@example.net\n    SMTP error from remote mail server after RCPT TO:<jane@example.net>:\n    host mx [192.0.2.7]: 550 5.1.1 User unknown", 'jane@example.net', '0236', 1],
             ["<jane@example.net>:\n192.0.2.9 does not like recipient.\nRemote host said: 550 5.1.10 no\nGiving up on 192.0.2.9.", 'jane@example.net', '0265', 1],
+            // the sender is another recipient here
+            ["<jane@example.net>: 554 no\n<news@example.com>: 550 5.1.1 no", '', '0000', 0],
             // the reason stands before the address
             ["Your message:\n   From:    news@example.com\n\n550 5.1.1 User unknown\n\nThe following recipients were affected:\n    jane@example.net\n\nOriginal Sender: <news@example.com>", 'jane@example.net', '0128', 1],
             ["Invalid final delivery userid: Jane@example.net\n\nOriginal message follows.\n\nMessage-Id: <1@example.com>\nTo: <jane@example.org>\nFrom: \"News\" <news@example.com>", 'Jane@example.net', '0233', 1],
@@ -2524,6 +2528,7 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             ["Failed address: jane@example.net\n--> RCPT To:<jane@example.net>\n<-- 450 No such user here", 'jane@example.net', '0263', 0],
             ["Your message to jane@example.net could not be delivered.\nThe server said \u{201c}450 mailbox unavailable\u{201d}", 'jane@example.net', '0263', 0],
             ['<jane@example.net>: host mx.example.net[192.0.2.7] said: 460 mailbox unavailable', 'jane@example.net', '0263', 0],
+            ["450 4.1.1 temporary error\n<jane@example.net>: 550 5.1.1 no", 'jane@example.net', '0263', 0],
             // other numbers are no reply code
             ["<jane@example.net>: User unknown\n\nExample Inc.\n400 Main Street", 'jane@example.net', '0236', 1],
             ["Your message to jane@example.net could not be delivered: User unknown\n\nHelpdesk: 415-555-1234", 'jane@example.net', '0236', 1],
@@ -2583,6 +2588,42 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
 
         foreach (['MAILER-DAEMON@example.com', 'Postmaster <postmaster@example.com>', 'post_master@example.com', '<>', 'Mail Delivery Subsystem <bounces@example.com>'] as $from) {
             static::assertSame('0265', $this->bounce('<jane@example.net>: 550 5.1.1 no', $from)['rule_no'], $from);
+        }
+    }
+
+    public function testTemporaryReportWithoutARecipientIsNotReplaced()
+    {
+        $file = __DIR__ . '/fixtures/temporary-report.mbox';
+        $mail = "From MAILER-DAEMON Mon Jan  5 10:00:00 2026\nFrom: MAILER-DAEMON@mx.example.com\nTo: news@example.com\nSubject: test\nMIME-Version: 1.0\n"
+            . "Content-Type: multipart/report; report-type=delivery-status; boundary=\"b\"\n\n"
+            . "--b\nContent-Type: text/plain\n\n<jane@example.net>: 550 5.1.1 no\n\n"
+            . "--b\nContent-Type: message/delivery-status\n\nReporting-MTA: dns; mx.example.com\n\nFinal-Recipient: local; jane\nAction: %s\nStatus: %s\n\n--b--\n";
+
+        foreach ([['failed', '5.1.1', '0265', 1], ['failed', '4.1.1', '0000', 0], ['delayed', '5.1.1', '0000', 0]] as $report) {
+            $results = [];
+            $bmh = new BounceMailHandler();
+            $bmh->testMode = true;
+            $bmh->actionFunction = static function () {
+                return true;
+            };
+            $bmh->customDSNRulesCallback = static function ($result) use (&$results) {
+                $results[] = [$result['rule_no'], $result['remove']];
+
+                return $result;
+            };
+
+            \file_put_contents($file, \sprintf($mail, $report[0], $report[1]));
+            \ob_start();
+
+            try {
+                $bmh->openLocal($this->getMailboxPath($file));
+                $bmh->processMailbox();
+            } finally {
+                \ob_end_clean();
+                \unlink($file);
+            }
+
+            static::assertSame([[$report[2], $report[3]]], $results, \implode(' ', $report));
         }
     }
 
