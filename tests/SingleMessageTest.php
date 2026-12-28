@@ -1712,16 +1712,12 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             $this->assertRule('0262', 'antispam', 0, \bmhDSNRules('', $mta . $jane . $sender . $other . $sender), $text);
             $this->assertRule('0262', 'antispam', 0, \bmhDSNRules('', $mta . $jane . $sender . $other . $dead), $text);
 
-            // only the second recipient has a (not empty) Diagnostic-Code: nothing changes
+            // only the second recipient has a (not empty) Diagnostic-Code: it says nothing about the first one
             foreach (['', "Diagnostic-Code:\n"] as $empty) {
                 $report = \str_replace("\r\n", "\n", $mta . $jane . $empty . $other . $sender);
                 $result = \bmhDSNRules('', $report);
 
-                static::assertSame(1, $result['remove'], $report);
-
-                if ($empty === '') {
-                    static::assertSame($ruleNo, $result['rule_no'], $report);
-                }
+                $this->assertRule('0000', 'unrecognized', 0, $result, $report);
             }
 
             foreach (['"jane doe"@example.net', 'JANE@example.net', '<jane@example.net>', 'jane@example.net (Jane)', '(Jane) jane@example.net'] as $address) {
@@ -1736,7 +1732,7 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
             $result = \bmhDSNRules('', $mta . $similar);
 
             static::assertSame('jane@example.net', $result['email'], $text);
-            static::assertSame([$ruleNo, 1], [$result['rule_no'], $result['remove']], $text);
+            static::assertSame(['0125', 1], [$result['rule_no'], $result['remove']], $text);
 
             // two codes for one recipient
             $result = \bmhDSNRules('', $mta . $jane . $sender . $dead);
@@ -1818,6 +1814,185 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
         }
     }
 
+    public function testTemporaryErrorsNeverRemove()
+    {
+        // [Status, Diagnostic-Code, message text]
+        foreach ([
+            ['5.0.0', 'smtp; 450 4.2.0 Mailbox temporarily unavailable', ''],
+            ['5.0.0', 'smtp; 450 mailbox unavailable', ''],
+            ['5.0.0', 'smtp;450-mailbox unavailable', ''],
+            ['5.0.0', 'smtp ; 450 mailbox unavailable', ''],
+            ['5.0.0', 'smtp; 452 4.2.1 mailbox temporarily disabled', ''],
+            ['5.0.0', "smtp; 452\r\n 4.2.1 mailbox temporarily disabled", ''],
+            ['5.0.0', 'X-Postfix; host mx.example.net[192.0.2.3] said: 450 User unknown', ''],
+            ['5.0.0', 'X-Postfix; host mx.example.net[192.0.2.3] said: 4.2.0 User unknown', ''],
+            ['5.0.0', 'smtp; User unknown (#4.3.0)', ''],
+            ['4.4.1', 'X-Postfix; connect to mx.example.net[192.0.2.3]:25: No route to host', ''],
+            ['4.4.3', '', '451 example.net: Name server timeout'],
+            // contradictory codes
+            ['4.4.7', 'smtp; 550 5.1.1 User unknown', ''],
+            ['4.4.7', '', '550 5.1.1 User unknown'],
+            ['5.0.0', 'smtp; 550 4.2.1 mailbox temporarily disabled', ''],
+            ['5.4.7', 'smtp; 554 5.4.7 Message expired, last error: 450 4.2.0 Mailbox unavailable', ''],
+            ['5.4.7', 'smtp; 554 5.4.7 Message expired 450 4.2.0 Mailbox unavailable', ''],
+            ['5.1.1', 'smtp; 450 4.1.1 undeliverable address: host mx.example.net[192.0.2.3] said: 550 5.1.1 User unknown', ''],
+        ] as $report) {
+            $this->assertRule('0263', 'defer', 0, $this->dsnReport($report[0], $report[1], $report[2]), \implode(' | ', $report));
+            static::assertSame('soft', $this->dsnReport($report[0], $report[1], $report[2])['bounce_type']);
+        }
+
+        foreach (['boxbe-cr.msg' => 'bloggs.fred@googlemail.com', 'boxbe-cr2.msg' => 'recipient@example.net'] as $file => $email) {
+            $mail = \str_replace("\r\n", "\n", (string) \file_get_contents(__DIR__ . '/fixtures/mail-deliverystatus-bounceparser/' . $file));
+
+            static::assertSame(1, \preg_match('/^Reporting-MTA:.*?(?=\n--)/ims', $mail, $report), $file);
+
+            // the text before the report
+            $message = (string) \strstr($mail, $report[0], true);
+            $result = \bmhDSNRules($message, $report[0]);
+
+            static::assertSame($email, $result['email'], $file);
+            $this->assertRule('0263', 'defer', 0, $result, $file);
+        }
+    }
+
+    public function testNumbersAreNotTemporaryCodes()
+    {
+        foreach ([
+            '550 5.1.1 User unknown',
+            '550 User unknown',
+            'User unknown',
+            '550 5.1.1 User unknown at 4.2.2.1',
+            '550 5.1.1 User unknown (server 4.5.6)',
+            '550 5.1.1 User unknown, ticket 450',
+            '550 5.1.1 User unknown, ticket: #450',
+            '550 5.1.1 User unknown, order 450 of 500',
+            'host mx.example.net[4.2.2.1] said: 550 5.1.1 User unknown',
+            'host 4.2.2.1: 4.2.2.1 User unknown',
+        ] as $text) {
+            $this->assertRule('0125', 'unknown', 1, $this->dsnRules($text), $text);
+        }
+
+        // the message text can be about another recipient
+        $this->assertRule('0125', 'unknown', 1, $this->dsnReport('5.1.1', '', '450 4.2.0 User unknown'), 'message text');
+    }
+
+    public function testOtherRecipientsNeverChangeTheResult()
+    {
+        $block = "Final-Recipient: rfc822; %s\r\nAction: %s\r\nStatus: %s\r\n";
+        $mta = "Reporting-MTA: dns; mx.example.com\r\n";
+        $jane = 'jane@example.net';
+        $dead = "Diagnostic-Code: smtp; 550 5.1.1 User unknown\r\n";
+        $temporary = "Diagnostic-Code: smtp; 450 4.2.0 Mailbox unavailable\r\n";
+
+        // 'first recipient' => [rule_no, rule_cat, remove, status_code, action]
+        $reports = [
+            \sprintf($block, $jane, 'failed', '5.1.1') . $dead      => ['0125', 'unknown', 1, '5.1.1', 'failed'],
+            \sprintf($block, $jane, 'failed', '4.2.0') . $temporary => ['0263', 'defer', 0, '4.2.0', 'failed'],
+            \sprintf($block, $jane, 'delayed', '4.0.0')             => ['0110', 'delayed', 0, '4.0.0', 'delayed'],
+            \sprintf($block, $jane, 'failed', '5.0.0')              => ['0000', 'unrecognized', 0, '5.0.0', 'failed'],
+            "Final-Recipient: rfc822; jane@example.net\r\n"         => ['0000', 'unrecognized', 0, '', ''],
+        ];
+        $others = [
+            \sprintf($block, 'other@example.org', 'failed', '5.1.1') . $dead,
+            \sprintf($block, 'other@example.org', 'failed', '4.2.0') . $temporary,
+            \sprintf($block, 'other@example.org', 'delayed', '4.0.0'),
+        ];
+
+        foreach ($reports as $report => $expected) {
+            foreach ($others as $other) {
+                // the empty line between the recipients can be missing
+                foreach (["\r\n", ''] as $line) {
+                    foreach (['', $jane] as $original) {
+                        $first = $original === '' ? $report : 'Original-Recipient: rfc822; ' . $original . "\r\n" . $report;
+                        $second = $original === '' ? $other : "Original-Recipient: rfc822; other@example.org\r\n" . $other;
+                        $text = $mta . "\r\n" . $first . $line . $second;
+                        $result = \bmhDSNRules('', $text);
+
+                        static::assertSame($jane, $result['email'], $text);
+                        static::assertSame([$expected[3], $expected[4]], [$result['status_code'], $result['action']], $text);
+                        $this->assertRule($expected[0], $expected[1], $expected[2], $result, $text);
+                    }
+                }
+            }
+        }
+
+        // the first recipient has no email address, so the second one is returned
+        foreach (['Final-Recipient', 'Original-Recipient'] as $field) {
+            foreach (["\r\n", ''] as $line) {
+                foreach (['LOCAL; joe', 'x400; /S=joe/', 'unknown; joe'] as $address) {
+                    $report = $field . ': ' . $address . "\r\n%s" . $line . $field . ": rfc822; jane@example.net\r\n%s";
+                    $failed = "Action: failed\r\nStatus: %s\r\n";
+                    $isDead = \sprintf($failed, '5.1.1') . $dead;
+                    $isTemporary = \sprintf($failed, '4.2.0') . $temporary;
+
+                    $this->assertRule('0263', 'defer', 0, \bmhDSNRules('', \sprintf($report, $isDead, $isTemporary)), $report);
+                    $this->assertRule('0125', 'unknown', 1, \bmhDSNRules('', \sprintf($report, $isTemporary, $isDead)), $report);
+                }
+            }
+        }
+
+        // all orders of the fields: the result is the same as for the returned recipient alone
+        $orders = [
+            'final'          => "Final-Recipient: rfc822; %1\$s\r\n",
+            'original'       => "Original-Recipient: rfc822; %1\$s\r\n",
+            'original final' => "Original-Recipient: rfc822; %1\$s\r\nFinal-Recipient: rfc822; %1\$s\r\n",
+            'final original' => "Final-Recipient: rfc822; %1\$s\r\nOriginal-Recipient: rfc822; %1\$s\r\n",
+        ];
+        $fields = [
+            "Action: failed\r\nStatus: 5.1.1\r\n" . $dead,
+            "Action: failed\r\nStatus: 4.2.0\r\n" . $temporary,
+            "Action: failed\r\nStatus: 5.0.0\r\n",
+            "Action: delayed\r\nStatus: 4.0.0\r\n",
+            "Action: failed\r\n" . $dead,
+        ];
+
+        foreach ($orders as $firstOrder => $first) {
+            foreach ($orders as $secondOrder => $second) {
+                foreach ($fields as $firstFields) {
+                    foreach ($fields as $secondFields) {
+                        // an Original-Recipient is preferred
+                        $isSecond = $firstOrder === 'final' && $secondOrder !== 'final';
+                        $email = $isSecond ? 'other@example.org' : $jane;
+                        $alone = \bmhDSNRules('', \sprintf($isSecond ? $second : $first, $email) . ($isSecond ? $secondFields : $firstFields));
+                        $blocks = [\sprintf($first, $jane) . $firstFields, \sprintf($second, 'other@example.org') . $secondFields];
+
+                        $report = $mta . "\r\n" . \implode("\r\n", $blocks);
+                        static::assertSame($alone, \bmhDSNRules('', $report), $report);
+
+                        // without the empty line, the blocks are only clear if both have the same fields
+                        $report = $mta . "\r\n" . \implode('', $blocks);
+                        $result = \bmhDSNRules('', $report);
+                        static::assertSame($email, $result['email'], $report);
+
+                        if ($firstOrder === $secondOrder) {
+                            static::assertSame($alone, $result, $report);
+                        } elseif ($result['remove'] === 1) {
+                            static::assertSame($alone, $result, $report);
+                        }
+                    }
+                }
+            }
+        }
+
+        // only one of the recipients has an Original-Recipient and the empty line is missing: nobody can say whose fields these are
+        $original = "Original-Recipient: rfc822; jane@example.net\r\n";
+        $isDead = \sprintf($block, 'other@example.org', 'failed', '5.1.1') . $dead;
+        $isUnclear = \sprintf($block, $jane, 'failed', '5.0.0');
+
+        foreach ([$isDead . $original . $isUnclear, $original . $isUnclear . $isDead] as $report) {
+            $this->assertRule('0000', 'unrecognized', 0, \bmhDSNRules('', $report), $report);
+        }
+
+        // one recipient: the order of the fields and an empty line do not matter
+        foreach ([
+            "Final-Recipient: rfc822; jane@example.net\r\nAction: failed\r\nStatus: 5.1.1\r\nOriginal-Recipient: rfc822; jane@example.net\r\n" . $dead,
+            "Original-Recipient: rfc822; jane@example.net\r\n\r\nFinal-Recipient: rfc822; jane@example.net\r\nAction: failed\r\nStatus: 5.1.1\r\n" . $dead,
+            "Final-Recipient: rfc822; jane@example.net\r\n\r\nAction: failed\r\nStatus: 5.1.1\r\n" . $dead,
+        ] as $report) {
+            $this->assertRule('0125', 'unknown', 1, \bmhDSNRules('', $report), $report);
+        }
+    }
+
     public function testDeadRecipientsAreStillRemoved()
     {
         // 'diagnostic text' => [rule_no and rule_cat of the report, rule_no and rule_cat of the body]
@@ -1842,7 +2017,7 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
         }
 
         $text = '450 4.1.1 <jane@example.net>: Recipient address rejected: undeliverable address: mailbox does not exist';
-        $this->assertRule('0148', 'unknown', 1, $this->dsnRules($text), $text);
+        $this->assertRule('0263', 'defer', 0, $this->dsnRules($text), $text);
 
         // neither the name nor the address of the reporting host says something about the sender
         foreach (['relay.example.net[192.0.2.9]', 'mx.example.net[25.5.1.8]'] as $host) {
@@ -1874,12 +2049,17 @@ final class SingleMessageTest extends \PHPUnit\Framework\TestCase
 
     private function dsnRules(string $diagnosticCode): array
     {
+        return $this->dsnReport('5.0.0', 'smtp; ' . $diagnosticCode, 'Delivery failed.');
+    }
+
+    private function dsnReport(string $status, string $diagnosticCode, string $message): array
+    {
         return \bmhDSNRules(
-            'Delivery failed.',
+            $message,
             "Final-Recipient: rfc822; jane@example.net\r\n"
             . "Action: failed\r\n"
-            . "Status: 5.0.0\r\n"
-            . 'Diagnostic-Code: smtp; ' . $diagnosticCode . "\r\n"
+            . 'Status: ' . $status . "\r\n"
+            . ($diagnosticCode === '' ? '' : 'Diagnostic-Code: ' . $diagnosticCode . "\r\n")
         );
     }
 

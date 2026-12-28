@@ -27,7 +27,7 @@
 '---------------------------------------------------------------------------'
 
 /**
- * next rule number (BODY): 0263 <br />
+ * next rule number (BODY): 0264 <br />
  * default category:        unrecognized: <br />
  * default rule no.:        0000 <br />
  */
@@ -609,6 +609,28 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
         }
     }
 
+    // several recipients: only read the fields of the returned one, not the "Status" or "Diagnostic-Code" of another one
+    $finals = \preg_match_all('/^Final-Recipient:/im', $dsn_report);
+    $originals = \preg_match_all('/^Original-Recipient:/im', $dsn_report);
+    // each recipient has one "Action" and one "Status", so two of them are two recipients, also if each has only one of the two recipient fields
+    $is_mixed = $finals + $originals > 1 && \max(\preg_match_all('/^Action:/im', $dsn_report), \preg_match_all('/^Status:/im', $dsn_report)) > 1;
+    if ($finals > 1 || $originals > 1 || $is_mixed) {
+        // the same field as for the email above
+        $field = \preg_match('/Original-Recipient:\s*rfc822;/i', $dsn_report) ? 'Original-Recipient:' : 'Final-Recipient:';
+        $own_field = '/^' . $field . '\s*rfc822;/im';
+
+        // a block ends at an empty line or, if that is missing, before the next field of the same name
+        $own_blocks = (array) \preg_grep($own_field, (array) \preg_split('/\n[ \t\r]*\n/', $dsn_report));
+        $own_blocks = (array) \preg_grep($own_field, (array) \preg_split('/^' . $field . '.*?\K\n(?=' . $field . ')/ims', (string) \reset($own_blocks)));
+        $dsn_report = (string) \reset($own_blocks);
+
+        // still the fields of two recipients in it: nobody can say whose they are
+        $has_two_finals = \preg_match('/^Final-Recipient:.*?^Final-Recipient:.*?^(?:Action|Status|Diagnostic-Code):/ims', $dsn_report);
+        if ($has_two_finals || \max(\preg_match_all('/^Action:/im', $dsn_report), \preg_match_all('/^Status:/im', $dsn_report)) > 1) {
+            $dsn_report = '';
+        }
+    }
+
     if (\preg_match('/Action:\s*(.+)/i', $dsn_report, $match)) {
         $action = \strtolower(\trim($match[1]));
         $result['action'] = $action;
@@ -874,7 +896,7 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
                 elseif (\preg_match('/relay\s+access\s+denied|relaying\s+denied|unable\s+to\s+relay|relay\s+not\s+permitted/i', $diag_code)) {
                     $result['rule_cat'] = 'antispam';
                     $result['rule_no'] = '0260';
-                } /* rule: defer, greylisting or the address could not be checked yet ("undeliverable address" is a dead recipient)
+                } /* rule: defer, greylisting or the address could not be checked yet ("undeliverable address" is not one of them)
                  * sample 1:
                  *   Diagnostic-Code: smtp; 450 4.2.0 <xxxxx@yourdomain.com>: Recipient address rejected: Greylisted
                  * sample 2:
@@ -1786,6 +1808,27 @@ function bmhDSNRules($dsn_msg, $dsn_report, $debug_mode = false): array
     } else {
         $result['bounce_type'] = $rule_categories[$result['rule_cat']]['bounce_type'];
         $result['remove'] = $rule_categories[$result['rule_cat']]['remove'];
+    }
+
+    // rule: defer, a temporary code of the recipient (4xx or 4.x.x) is no evidence that the recipient is dead,
+    // also if there is a permanent code. The codes in "$dsn_msg" can belong to another recipient.
+    if ($result['remove'] === 1) {
+        $enhanced_code = '#?4\.\d{1,3}\.\d{1,3}(?!\.?\d)';
+        // at the start, after "said: " or in "(#4.4.1)", but not "ticket 450" or "server 4.5.6"
+        $position = '(?:^(?:\s*[\w-]+\s*;)?\s*|:\s+|\()';
+        $code = '4\d\d(?=[\s:-]|$)|(?:[45]\d\d[\s-]+)?' . $enhanced_code;
+        $code_pair = '(?<![\d.])4\d\d[\s-]+' . $enhanced_code;
+
+        $has_diagnostic_code = $diag_code !== $dsn_msg;
+        $has_temporary_status = \strpos((string) $status_code, '4') === 0;
+        $has_temporary_code = $has_diagnostic_code && \preg_match('/' . $position . '(?:' . $code . ')|' . $code_pair . '/', $diag_code);
+
+        if ($has_temporary_status || $has_temporary_code) {
+            $result['rule_cat'] = 'defer';
+            $result['rule_no'] = '0263';
+            $result['bounce_type'] = $rule_categories['defer']['bounce_type'];
+            $result['remove'] = $rule_categories['defer']['remove'];
+        }
     }
 
     return $result;
